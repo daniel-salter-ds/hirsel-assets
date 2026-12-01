@@ -39,19 +39,43 @@ the encoded representation.
 `std.http` rejects raw and percent-encoded dot segments before the handler runs.
 
 The builder hashes each file in 8 KiB chunks and stores only paths, lengths,
-modification times and validators. For each request, `respond` compares the
-selected file's size and modification time with the hashed version. If either
-changed, it hashes the file again and serves the new version under its original
-name, while the fingerprinted name of the old version gets 404. The re-hash runs
-in the handler, so keep `handler_bytes` above 8 KiB (the `std.http` default is
-256 KiB).
+modification times and validators. A version of a file is its size and its
+modification time.
+
+For each request, `respond` compares the selected file with the hashed version.
+If its size or modification time changed, `respond` hashes the file again and
+answers with the file's current bytes, length and ETag under its original name,
+while the fingerprinted name of the old version gets 404. The hash reads the
+file in 1 KiB blocks, so it fits a 4096-byte `handler_bytes` for a file of any
+size. The manifest is not updated: a changed file is hashed on every request
+for it. A name that no longer holds a regular file gets 404. Any other read
+failure fails the handler, which `std.http` logs with the route and answers
+with 500.
+
+This check is the whole mechanism, so `hirsel dev` and other long-running
+servers need no file watcher. Two limits follow from what a version is. An edit
+that keeps the size and lands in the same file system timestamp tick as the
+hashed version is not seen. A gzip sibling is its own file, so after editing
+`style.css` regenerate `style.css.gz`, or a client that accepts gzip keeps
+getting the old sibling.
 
 The connection opens the file under the manifest's read-only grant and sends its
-byte span through its existing output buffer. If the file changes between
-`respond` and the send, the response is a 500 before any header is sent, so
-every response's length and ETag describe the bytes it carries. A file rewritten
-in place while its body is being sent ends the connection early. For a release,
-keep the directory unchanged and build a manifest for a fresh directory.
+byte span through its existing output buffer. `std.http` compares the open file
+with the version the head describes:
+
+- Before the head is sent. If the file changed between `respond` and the send,
+  the response is a 500 and no part of the stale head is sent. The next request
+  hashes the new version.
+- Before the last block of the body is sent. A sent head cannot be taken back,
+  so if the file changed during the send, the connection ends short of the
+  declared `Content-Length`. HTTP/1.1 makes that an incomplete message (RFC 9112
+  §8), which clients reject instead of using.
+
+So a complete 200 or 206 always carries the bytes its length and ETag describe.
+`std.http` logs neither case. The second check is in `std@1` after v0.4.3-pre.
+With the v0.4.3-pre `std`, a file rewritten in place during the send can still
+arrive complete with bytes of both versions. For a release, keep the
+directory unchanged and build a manifest for a fresh directory.
 
 ## Caching and ranges
 
@@ -70,9 +94,10 @@ length and omits the body.
 ## Laws
 
 `laws.hirsel` serves a scratch directory over loopback HTTP and checks byte
-ranges against RFC 9110 §14, in-place edits (new version under the original
-name, 404 for the old fingerprint), strong validators and `If-None-Match`, and
-the build-time memory budget with a non-root mount.
+ranges against RFC 9110 §14, in-place edits within a 4096-byte handler budget
+(a longer, a shorter and a same-length version each served whole under the
+SHA-256 of its bytes, and 404 for the old fingerprint), strong validators and
+`If-None-Match`, and the build-time memory budget with a non-root mount.
 
 ## License
 

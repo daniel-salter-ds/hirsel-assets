@@ -190,41 +190,81 @@ fn dir_ranges(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     holds(ok, "a byte range disagreed with RFC 9110 §14")
 }
 
-fn served(n: Net, c: Clock, address: Addr, asset_path: String, expected: Bytes) -> Option[
+/// The response for asset_path is a 200 carrying exactly the bytes the named file
+/// holds now, with their length and their SHA-256 as the ETag, which is returned.
+fn served(d: Dir, n: Net, c: Clock, address: Addr, asset_path: String, name: String) -> Option[
     Bytes] waits {
+    let expected = result.unwrap(std.file.read(d, name))
+    let mut hash = sha256.start()
+    sha256.add(mut hash, expected, 0, list.len(expected))
+    let digest = sha256.finish(hash)
+    let mut tag: Bytes = list.with_capacity(66)
+    list.push(mut tag, b'"')
+    std.hex.append_from(mut tag, 32, scoped fn(i: u64) -> u8 {
+        digest[i]
+    })
+    list.push(mut tag, b'"')
     let r = exchange(n, c, address, "GET", asset_path, "")
     if status(r) != 200 || body(r) != expected || !field_is(r, "Content-Length", decimal(list.len(
         expected))) {
         return None
     }
-    let tag = field(r, "ETag")?
-    Some(std.http.copy_bytes(tag))
+    if field(r, "ETag")? != tag {
+        return None
+    }
+    Some(take tag)
 }
 
-/// Bug (8035): the manifest kept the length and ETag it hashed at startup, so an
-/// edited file was served cut at its old length (or claimed bytes it no longer
-/// had) under its old ETag. Each response must describe the file's current bytes,
-/// and the fingerprinted name of the hashed version must no longer resolve.
+fn patterned(size: u64, salt: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(size)
+    for i in 0u64 .. size {
+        list.push(mut data, int.narrow((i + salt) % 251))
+    }
+    take data
+}
+
+/// Bug (8035, 8048): the manifest kept the length and ETag it hashed at startup, so an
+/// edited file was served cut at its old length (13874 of 17111 bytes) under its old
+/// ETag, and hashing it again needed more than the handler budget, so the request got
+/// 500. After each edit (longer, shorter, same length at a later modification time)
+/// the next response must carry the file's current bytes, with their SHA-256 as the
+/// ETag, within a 4096-byte handler budget, and the fingerprinted name of the hashed
+/// version must no longer resolve.
 @test
 fn dir_edit(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
-    result.unwrap(std.file.write(d, "app.js", b"hello"))
-    let running = start(n, c, tasks, result.unwrap(assets.from_dir(d, list.new())), 262144)
+    result.unwrap(std.dir.create_dir(d, "sdk"))
+    let name = "sdk/entries.js"
+    let url = "/sdk/entries.js"
+    result.unwrap(std.file.write(d, name, patterned(13874, 0)))
+    let running = start(n, c, tasks, result.unwrap(assets.from_dir(d, list.new())), 4096)
     let a = running.address
-    let Some(first) = served(n, c, a, "/app.js", b"hello") else {
+    let Some(first) = served(d, n, c, a, url, name) else {
         fail("the hashed version was not served")
     }
-    result.unwrap(std.file.write(d, "app.js", b"hello, edited world"))
-    let Some(grown) = served(n, c, a, "/app.js", b"hello, edited world") else {
-        fail("a grown file was not served whole")
+    let mut alias = string.from("/sdk/entries-")
+    string.push(mut alias, result.unwrap(string.from_utf8(std.http.copy_bytes(list.slice(first, 1,
+        9)))))
+    string.push(mut alias, ".js")
+    if served(d, n, c, a, alias, name) == None {
+        fail("the fingerprinted name did not serve the hashed version")
     }
-    result.unwrap(std.file.write(d, "app.js", b"hi"))
-    let Some(shrunk) = served(n, c, a, "/app.js", b"hi") else {
-        fail("a shrunk file was not served at its new length")
+    result.unwrap(std.file.write(d, name, patterned(17111, 1)))
+    if served(d, n, c, a, url, name) == None {
+        fail("a grown file was not served whole under its own ETag")
     }
-    let alias = status(exchange(n, c, a, "GET", "/app-2cf24dba.js", ""))
+    result.unwrap(std.file.write(d, name, patterned(9000, 2)))
+    if served(d, n, c, a, url, name) == None {
+        fail("a shrunk file was not served at its new length under its own ETag")
+    }
+    // Two writes inside one timestamp tick of the file system share a modification time.
+    clock.sleep_ns(c, 50000000)
+    result.unwrap(std.file.write(d, name, patterned(9000, 3)))
+    if served(d, n, c, a, url, name) == None {
+        fail("a file rewritten at the same length was not served with its new bytes and ETag")
+    }
+    let old_name = status(exchange(n, c, a, "GET", alias, ""))
     finish(take running)
-    holds(first != grown && grown != shrunk && first != shrunk && alias == 404,
-        "an edited file kept its old ETag or its old fingerprinted name")
+    holds(old_name == 404, "the fingerprinted name of a replaced version still resolved")
 }
 
 fn gzip_hello() -> Bytes {

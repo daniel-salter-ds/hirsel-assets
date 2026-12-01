@@ -129,14 +129,20 @@ fn fingerprint(name: String, tag: String) -> String {
     take alias
 }
 
+/// The read block for a hash at startup, and for one made while answering a
+/// request, which has to fit a 4096-byte handler budget with the reply.
+const STARTUP_BLOCK: u64 = 8192
+
+const REQUEST_BLOCK: u64 = 1024
+
 /// Hashes one version of a file. The file is read again until its size and
 /// modification time are the same before and after the bytes that were hashed.
-fn disk_representation(root: Dir, name: String, coding: Coding) -> Result[Representation,
-    IoError] waits {
+fn disk_representation(root: Dir, name: String, coding: Coding, block_bytes: u64) -> Result[
+    Representation, IoError] waits {
     loop {
         let mut source = std.file.open(root, name, Read)?
         let before = std.file.stat(mut source)?
-        let mut block: Bytes = list.with_capacity(8192)
+        let mut block: Bytes = list.with_capacity(block_bytes)
         let mut digest = sha256.start()
         let mut size = 0u64
         loop {
@@ -159,15 +165,18 @@ fn disk_representation(root: Dir, name: String, coding: Coding) -> Result[Repres
 
 /// The representation of a file as it is now: None if the file still has the
 /// version that was hashed, otherwise the representation of its new version.
+/// A name that no longer holds a regular file is NotFound.
 fn version_now(indexed: Representation) -> Result[Option[Representation], IoError] waits {
     match indexed.source {
         Embedded(_) => Ok(None),
         Disk(root, name, modified_ns) => {
-            let now = std.dir.stat(root, name)?
-            if now.size == indexed.size && now.modified_ns == modified_ns {
+            let Stat(kind: File, size, modified_ns: now_ns) = std.dir.stat(root, name)? else {
+                return Error(NotFound)
+            }
+            if size == indexed.size && now_ns == modified_ns {
                 return Ok(None)
             }
-            Ok(Some(disk_representation(root, name, indexed.coding)?))
+            Ok(Some(disk_representation(root, name, indexed.coding, REQUEST_BLOCK)?))
         },
     }
 }
@@ -210,7 +219,7 @@ pub fn from_dir(directory: Dir, take mount: List[String]) -> Result[Manifest, Bu
         if sidecar_file {
             continue
         }
-        let identity = disk_representation(root, name, Identity) ?=> |e| AssetRead(
+        let identity = disk_representation(root, name, Identity, STARTUP_BLOCK) ?=> |e| AssetRead(
             std.dir.WalkError(path: string.from(name), error: Io(e)))
         let alias = fingerprint(name, identity.etag)
         if !std.set.insert(mut urls, string.from(name)) {
@@ -238,8 +247,9 @@ pub fn from_dir(directory: Dir, take mount: List[String]) -> Result[Manifest, Bu
             string.push(mut sidecar, ".gz")
             match std.dir.stat(root, sidecar) {
                 Ok(Stat(kind: File, ..)) => {
-                    let encoded = disk_representation(root, sidecar, Gzip) ?=> |e| AssetRead(
-                        std.dir.WalkError(path: string.from(sidecar), error: Io(e)))
+                    let encoded = disk_representation(root, sidecar, Gzip,
+                        STARTUP_BLOCK) ?=> |e| AssetRead(std.dir.WalkError(path: string.from(
+                        sidecar), error: Io(e)))
                     list.push(mut formats, take encoded)
                 },
                 Error(NotFound) => {},
@@ -533,7 +543,7 @@ fn file_reply(req: std.http.Request, item: Entry, immutable: bool) -> Result[std
         Ok(Some(_)) if immutable => std.http.response(404, list.new(), false),
         Ok(Some(fresh)) => version_reply(req, item, fresh, false),
         Error(NotFound) => std.http.response(404, list.new(), false),
-        Error(_) => std.http.response(500, list.new(), false),
+        Error(_) => fail("asset could not be read for its response"),
     }
 }
 
