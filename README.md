@@ -72,10 +72,8 @@ with the version the head describes:
   §8), which clients reject instead of using.
 
 So a complete 200 or 206 always carries the bytes its length and ETag describe.
-`std.http` logs neither case. The second check is in `std@1` after v0.4.3-pre.
-With the v0.4.3-pre `std`, a file rewritten in place during the send can still
-arrive complete with bytes of both versions. For a release, keep the
-directory unchanged and build a manifest for a fresh directory.
+For a release, keep the directory unchanged and build a manifest for a fresh
+directory. Embedded whole responses share their bytes across requests.
 
 ## Caching and ranges
 

@@ -1,5 +1,6 @@
 name: Package laws
 on:
+  pull_request:
   schedule:
     - cron: '41 5 * * *'
   push:

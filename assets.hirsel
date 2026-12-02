@@ -37,67 +37,33 @@ fn file_type(name: String) -> (String, bool) {
     }
     let mut ext = string.from(extension)
     string.make_ascii_lower(mut ext)
-    if ext == "html" || ext == "htm" {
-        return ("text/html", true)
+    match ext {
+        "html" => ("text/html", true),
+        "htm" => ("text/html", true),
+        "css" => ("text/css", true),
+        "js" => ("text/javascript", true),
+        "mjs" => ("text/javascript", true),
+        "json" => ("application/json", true),
+        "map" => ("application/json", true),
+        "wasm" => ("application/wasm", true),
+        "svg" => ("image/svg+xml", true),
+        "txt" => ("text/plain", true),
+        "png" => ("image/png", false),
+        "jpg" => ("image/jpeg", false),
+        "jpeg" => ("image/jpeg", false),
+        "gif" => ("image/gif", false),
+        "webp" => ("image/webp", false),
+        "avif" => ("image/avif", false),
+        "ico" => ("image/x-icon", false),
+        "woff" => ("font/woff", false),
+        "woff2" => ("font/woff2", false),
+        "mp3" => ("audio/mpeg", false),
+        "ogg" => ("audio/ogg", false),
+        "wav" => ("audio/wav", false),
+        "mp4" => ("video/mp4", false),
+        "webm" => ("video/webm", false),
+        _ => ("application/octet-stream", false),
     }
-    if ext == "css" {
-        return ("text/css", true)
-    }
-    if ext == "js" || ext == "mjs" {
-        return ("text/javascript", true)
-    }
-    if ext == "json" || ext == "map" {
-        return ("application/json", true)
-    }
-    if ext == "wasm" {
-        return ("application/wasm", true)
-    }
-    if ext == "svg" {
-        return ("image/svg+xml", true)
-    }
-    if ext == "txt" {
-        return ("text/plain", true)
-    }
-    if ext == "png" {
-        return ("image/png", false)
-    }
-    if ext == "jpg" || ext == "jpeg" {
-        return ("image/jpeg", false)
-    }
-    if ext == "gif" {
-        return ("image/gif", false)
-    }
-    if ext == "webp" {
-        return ("image/webp", false)
-    }
-    if ext == "avif" {
-        return ("image/avif", false)
-    }
-    if ext == "ico" {
-        return ("image/x-icon", false)
-    }
-    if ext == "woff" {
-        return ("font/woff", false)
-    }
-    if ext == "woff2" {
-        return ("font/woff2", false)
-    }
-    if ext == "mp3" {
-        return ("audio/mpeg", false)
-    }
-    if ext == "ogg" {
-        return ("audio/ogg", false)
-    }
-    if ext == "wav" {
-        return ("audio/wav", false)
-    }
-    if ext == "mp4" {
-        return ("video/mp4", false)
-    }
-    if ext == "webm" {
-        return ("video/webm", false)
-    }
-    ("application/octet-stream", false)
 }
 
 /// A directory read failed, a symlink was encountered, or two assets claimed the same URL.
@@ -170,7 +136,7 @@ fn version_now(indexed: Representation) -> Result[Option[Representation], IoErro
     match indexed.source {
         Embedded(_) => Ok(None),
         Disk(root, name, modified_ns) => {
-            let Stat(kind: File, size, modified_ns: now_ns) = std.dir.stat(root, name)? else {
+            let Stat(kind: File, size, modified_ns: now_ns, ..) = std.dir.stat(root, name)? else {
                 return Error(NotFound)
             }
             if size == indexed.size && now_ns == modified_ns {
@@ -285,107 +251,12 @@ fn name_kind(item: Entry, requested: List[String]) -> u8 {
     }
 }
 
-type Qualities {
-    identity: Option[u16],
-    gzip: Option[u16],
-    brotli: Option[u16],
-    wildcard: Option[u16]
-}
-
-fn ows(c: u8) -> bool {
-    c == b' ' || c == b'\t'
-}
-
-fn trim(raw: Bytes) -> View[Bytes] in raw {
-    let mut from: u64 = 0
-    let mut end = list.len(raw)
-    while from < end && ows(raw[from]) {
-        from += 1
-    }
-    while from < end && ows(raw[end - 1]) {
-        end -= 1
-    }
-    list.slice(raw, from, end)
-}
-
-fn weight(parameter: Bytes) -> Option[u16] {
-    let p = trim(parameter)
-    let n = list.len(p)
-    if n < 3 || n > 7 || (p[0] != b'q' && p[0] != b'Q') || p[1] != b'=' || (p[2] != b'0' && p[2] !=
-        b'1') {
-        return None
-    }
-    let whole = p[2] == b'1'
-    let mut value: u16 = if whole {
-        1000
-    } else {
-        0
-    }
-    if n == 3 {
-        return Some(value)
-    }
-    if p[3] != b'.' {
-        return None
-    }
-    let mut factor: u16 = 100
-    for i in 4u64 .. n {
-        let digit = p[i]
-        if !int.is_ascii_digit(digit) || whole && digit != b'0' {
-            return None
-        }
-        let d: u16 = int.widen(digit - b'0')
-        value += factor * d
-        factor /= 10
-    }
-    Some(value)
-}
-
-fn higher(current: Option[u16], proposed: u16) -> Option[u16] {
-    match current {
-        Some(existing) => Some(order.max(existing, proposed)),
-        None => Some(proposed),
-    }
-}
-
-fn accept(mut q: Qualities, raw: Bytes) {
-    let n = list.len(raw)
-    let mut from: u64 = 0
-    while from < n {
-        let mut end = from
-        while end < n && raw[end] != b',' {
-            end += 1
-        }
-        let mut semicolon = from
-        while semicolon < end && raw[semicolon] != b';' {
-            semicolon += 1
-        }
-        let coding = trim(list.slice(raw, from, semicolon))
-        let item = if semicolon == end {
-            Some(1000u16)
-        } else {
-            weight(list.slice(raw, semicolon + 1, end))
-        }
-        if let Some(amount) = item {
-            if std.http1.equal_ascii(coding, string.as_bytes("gzip")) {
-                q.gzip = higher(q.gzip, amount)
-            } else if std.http1.equal_ascii(coding, string.as_bytes("br")) {
-                q.brotli = higher(q.brotli, amount)
-            } else if std.http1.equal_ascii(coding, string.as_bytes("identity")) {
-                q.identity = higher(q.identity, amount)
-            } else if coding == string.as_bytes("*") {
-                q.wildcard = higher(q.wildcard, amount)
-            }
-        }
-        from = end + 1
-    }
-}
-
-fn qualities(req: std.http.Request) -> Qualities {
-    let mut q = Qualities(identity: None, gzip: None, brotli: None, wildcard: None)
+fn qualities(req: std.http.Request) -> std.http1.EncodingWeights {
+    let mut q = std.http1.encoding_weights()
     let name = string.as_bytes("Accept-Encoding")
     let mut i: u64 = 0
     while let Some(raw) = std.http.field_at(req, name, i) {
-        accept(mut q, raw)
+        std.http1.accept_encoding(mut q, raw)
         i += 1
     }
     q
@@ -398,7 +269,7 @@ fn assigned(q: Option[u16], fallback: u16) -> u16 {
     }
 }
 
-fn quality(q: Qualities, coding: Coding) -> (u16, u8) {
+fn quality(q: std.http1.EncodingWeights, coding: Coding) -> (u16, u8) {
     let any = assigned(q.wildcard, 0)
     match coding {
         Identity => (assigned(q.identity, if q.wildcard == Some(0u16) {
@@ -411,7 +282,7 @@ fn quality(q: Qualities, coding: Coding) -> (u16, u8) {
     }
 }
 
-fn choose(item: Entry, q: Qualities) -> Option[View[Representation]] in item {
+fn choose(item: Entry, q: std.http1.EncodingWeights) -> Option[View[Representation]] in item {
     let n = list.len(item.formats)
     let mut best = n
     let mut highest: u16 = 0
@@ -428,14 +299,14 @@ fn choose(item: Entry, q: Qualities) -> Option[View[Representation]] in item {
 }
 
 fn matches_tag(raw: Bytes, expected: Bytes) -> bool {
-    let input = trim(raw)
+    let input = std.http1.trim_ows(raw)
     if input == string.as_bytes("*") {
         return true
     }
     let mut at: u64 = 0
     let n = list.len(input)
     while at < n {
-        if ows(input[at]) || input[at] == b',' {
+        if std.http_connection_fields.whitespace(input[at]) || input[at] == b',' {
             at += 1
             continue
         }
@@ -455,7 +326,7 @@ fn matches_tag(raw: Bytes, expected: Bytes) -> bool {
         }
         at += 1
         let matched = list.slice(input, from, at) == expected
-        while at < n && ows(input[at]) {
+        while at < n && std.http_connection_fields.whitespace(input[at]) {
             at += 1
         }
         if at != n && input[at] != b',' {
@@ -481,13 +352,10 @@ fn unchanged(req: std.http.Request, etag: String) -> bool {
     false
 }
 
-fn owned(s: String) -> Result[Bytes, std.http.HandlerError] {
-    Ok(std.http.copy_bytes(string.as_bytes(s)))
-}
-
 fn field(mut reply: std.http.Response, name: String, value: String) -> Result[(),
     std.http.HandlerError] {
-    std.http.header(mut reply, owned(name)?, owned(value)?)
+    std.http.header(mut reply, std.http.copy_bytes(string.as_bytes(name)), std.http.copy_bytes(
+        string.as_bytes(value)))
 }
 
 fn range_request(req: std.http.Request, selected: Representation) -> Option[std.object.Want] {
@@ -521,6 +389,8 @@ fn payload(selected: Representation, status: u16, first: u64, end: u64) -> Resul
             if status == 200 {
                 return std.http.response_shared(status, take body, false)
             }
+            // Hirsel gap: fixed-length HTTP replies cannot carry a Shared[Bytes] slice.
+            // The measured writer copies each range chunk across the handler boundary.
             let write: std.http.BodyWriter = fn(mut _out: Bytes, flush: scoped fn(Bytes) ->
                 bool waits) -> bool waits {
                 flush(list.slice(body, first, end))

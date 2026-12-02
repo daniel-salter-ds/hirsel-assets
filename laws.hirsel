@@ -37,7 +37,7 @@ fn serve(take job: Server) waits {
     cfg.conns_max = 4
     cfg.ip_sockets_max = 4
     cfg.handler_bytes = handler_bytes
-    result.unwrap(std.http.serve_with_stop(take listeners, c, tasks, errors, take cfg,
+    result.unwrap(std.http.serve_with_stop(Listeners(take listeners), c, tasks, errors, take cfg,
         result.unwrap(std.router.build(take routes)), take files, take stop))
 }
 
@@ -159,13 +159,16 @@ fn dir_ranges(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     let mut text: Bytes = list.new()
     list.fill(mut text, 512, b'x')
     result.unwrap(std.file.write(d, "style.css", text))
-    result.unwrap(std.file.write(d, "style.css.gz", std.flate.encode(Gzip, text, 6)))
+    let mut compressed: Bytes = list.new()
+    std.flate.encode(mut compressed, Gzip, text, 6)
+    result.unwrap(std.file.write(d, "style.css.gz", compressed))
     let running = start(n, c, tasks, result.unwrap(assets.from_dir(d, list.new())), 262144)
     let a = running.address
     let zipped = exchange(n, c, a, "GET", "/style.css", "Accept-Encoding: gzip\r\n")
+    let mut decoded: Bytes = list.new()
+    result.unwrap(std.flate.decode(mut decoded, Gzip, body(zipped), 512))
     if status(zipped) != 200 || !field_is(zipped, "Content-Encoding", "gzip") || !field_is(zipped,
-        "Content-Type", "text/css") || result.unwrap(std.flate.decode(Gzip, std.http.copy_bytes(
-        body(zipped)), 512)) != text {
+        "Content-Type", "text/css") || decoded != text {
         fail("the gzip sibling was not served as the gzip representation")
     }
     let prefix = exchange(n, c, a, "GET", "/style.css",
@@ -194,7 +197,8 @@ fn dir_ranges(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
 /// holds now, with their length and their SHA-256 as the ETag, which is returned.
 fn served(d: Dir, n: Net, c: Clock, address: Addr, asset_path: String, name: String) -> Option[
     Bytes] waits {
-    let expected = result.unwrap(std.file.read(d, name))
+    let mut expected: Bytes = list.new()
+    result.unwrap(std.file.read(d, mut expected, name))
     let mut hash = sha256.start()
     sha256.add(mut hash, expected, 0, list.len(expected))
     let digest = sha256.finish(hash)
