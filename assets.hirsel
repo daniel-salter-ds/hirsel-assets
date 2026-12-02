@@ -272,11 +272,7 @@ fn assigned(q: Option[u16], fallback: u16) -> u16 {
 fn quality(q: std.http1.EncodingWeights, coding: Coding) -> (u16, u8) {
     let any = assigned(q.wildcard, 0)
     match coding {
-        Identity => (assigned(q.identity, if q.wildcard == Some(0u16) {
-            0
-        } else {
-            1000
-        }), 0u8),
+        Identity => (assigned(q.identity, assigned(q.wildcard, 1)), 0u8),
         Gzip => (assigned(q.gzip, any), 1u8),
         Brotli => (assigned(q.brotli, any), 2u8),
     }
@@ -358,7 +354,7 @@ fn field(mut reply: std.http.Response, name: String, value: String) -> Result[()
         string.as_bytes(value)))
 }
 
-fn range_request(req: std.http.Request, selected: Representation) -> Option[std.object.Want] {
+fn range_request(req: std.http.Request, selected: Representation) -> Option[std.http_range.Want] {
     if std.http.method(req) != b"GET" || std.http.field_at(req, b"range", 1) != None ||
         std.http.field_at(req, b"if-range", 1) != None {
         return None
@@ -369,7 +365,7 @@ fn range_request(req: std.http.Request, selected: Representation) -> Option[std.
         }
     }
     let value = std.http.field(req, b"range")?
-    let want = std.http_object.parse_range(value)?
+    let want = std.http_range.parse_range(value)?
     // A nonzero suffix is satisfiable even for an empty file (§14.1.2). Ignore it
     // under §14.2 because there is no last byte for a 206 Content-Range.
     match want {
@@ -414,16 +410,16 @@ fn version_reply(req: std.http.Request, item: Entry, selected: Representation, i
         std.http.response(304, list.new(), false)?
     } else if let Some(want) = range_request(req, selected) {
         let size = selected.size
-        let Some((first, end)) = std.object.range_span(want, size) else {
+        let Some((first, end)) = std.http_range.range_span(want, size) else {
             let mut unsatisfied = std.http.response(416, b"", false)?
-            std.http.header(mut unsatisfied, b"Content-Range", std.http_object.content_range(size,
+            std.http.header(mut unsatisfied, b"Content-Range", std.http_range.content_range(size,
                 None))?
             field(mut unsatisfied, "Accept-Ranges", "bytes")?
             field(mut unsatisfied, "Vary", "Accept-Encoding")?
             return Ok(take unsatisfied)
         }
         let mut partial = payload(selected, 206, first, end)?
-        std.http.header(mut partial, b"Content-Range", std.http_object.content_range(size, Some((
+        std.http.header(mut partial, b"Content-Range", std.http_range.content_range(size, Some((
             first, end))))?
         take partial
     } else {
