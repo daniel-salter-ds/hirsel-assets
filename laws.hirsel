@@ -68,8 +68,19 @@ type Reply {
     head: std.http1.Head,
 }
 
+type Edit {
+    d: Dir,
+    name: String,
+    data: Bytes,
+}
+
 fn exchange(n: Net, c: Clock, address: Addr, method: String, target: String, fields: String) ->
     Reply waits {
+    exchange_with(n, c, address, method, target, fields, 2162688, None)
+}
+
+fn exchange_with(n: Net, c: Clock, address: Addr, method: String, target: String, fields: String,
+    capacity: u64, take edit: Option[Edit]) -> Reply waits {
     let mut ask = string.from(method)
     string.push(mut ask, " ")
     string.push(mut ask, target)
@@ -90,14 +101,31 @@ fn exchange(n: Net, c: Clock, address: Addr, method: String, target: String, fie
         }
         sent += count
     }
-    let mut wire: Bytes = list.with_capacity(2162688)
+    let mut wire: Bytes = list.with_capacity(capacity)
+    let mut head = std.http1.head()
+    let mut pending = take edit
     loop {
         let room = list.capacity(wire) - list.len(wire)
-        if result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) == 0 {
+        let editing = if let Some(_) = pending {
+            true
+        } else {
+            false
+        }
+        let chunk = if editing {
+            order.min(room, 1024u64)
+        } else {
+            room
+        }
+        if result.unwrap(host.recv_bounded(mut input, mut wire, chunk, until)) == 0 {
             break
         }
+        if editing && std.http1.response(wire, mut head) == Complete {
+            let Edit(d, name, data: take data) = option.unwrap(replace(mut pending, None))
+            let mut file = result.unwrap(std.file.open(d, name, ReadWrite))
+            result.unwrap(std.file.write_at(mut file, 0, data))
+            result.unwrap(std.file.close(take file))
+        }
     }
-    let mut head = std.http1.head()
     if std.http1.response(wire, mut head) != Complete {
         fail("incomplete response head")
     }
@@ -230,7 +258,7 @@ fn patterned(size: u64, salt: u64) -> Bytes {
 /// Bug (8035, 8048): the manifest kept the length and ETag it hashed at startup, so an
 /// edited file was served cut at its old length (13874 of 17111 bytes) under its old
 /// ETag, and hashing it again needed more than the handler budget, so the request got
-/// 500. After each edit (longer, shorter, same length at a later modification time)
+/// 500. After each edit (same length at a later modification time, longer, shorter)
 /// the next response must carry the file's current bytes, with their SHA-256 as the
 /// ETag, within a 4096-byte handler budget, and the fingerprinted name of the hashed
 /// version must no longer resolve.
@@ -252,6 +280,12 @@ fn dir_edit(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     if served(d, n, c, a, alias, name) == None {
         fail("the fingerprinted name did not serve the hashed version")
     }
+    // Two writes inside one timestamp tick of the file system share a modification time.
+    clock.sleep_ns(c, 50000000)
+    result.unwrap(std.file.write(d, name, patterned(13874, 3)))
+    if served(d, n, c, a, url, name) == None {
+        fail("a file rewritten at the same length was not served with its new bytes and ETag")
+    }
     result.unwrap(std.file.write(d, name, patterned(17111, 1)))
     if served(d, n, c, a, url, name) == None {
         fail("a grown file was not served whole under its own ETag")
@@ -260,15 +294,43 @@ fn dir_edit(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     if served(d, n, c, a, url, name) == None {
         fail("a shrunk file was not served at its new length under its own ETag")
     }
-    // Two writes inside one timestamp tick of the file system share a modification time.
-    clock.sleep_ns(c, 50000000)
-    result.unwrap(std.file.write(d, name, patterned(9000, 3)))
-    if served(d, n, c, a, url, name) == None {
-        fail("a file rewritten at the same length was not served with its new bytes and ETag")
-    }
     let old_name = status(exchange(n, c, a, "GET", alias, ""))
     finish(take running)
     holds(old_name == 404, "the fingerprinted name of a replaced version still resolved")
+}
+
+fn replaced_mid_send(d: Dir, n: Net, c: Clock, address: Addr, name: String, take before: Bytes,
+    take after: Bytes) -> bool waits {
+    result.unwrap(std.file.write(d, name, before))
+    let mut url = string.from("/")
+    string.push(mut url, name)
+    let length = list.len(before)
+    let r = exchange_with(n, c, address, "GET", url, "", length + 65536, Some(Edit(d,
+        name: string.from(name), data: take after)))
+    status(r) == 200 && field_is(r, "Content-Length", decimal(length)) && (list.len(body(r)) <
+        length || body(r) == before)
+}
+
+/// The client edits after reading the head while a body larger than the socket
+/// buffers is still sending. The edit overwrites bytes without truncating, so
+/// the writer can read the entire old length even when the file changed. RFC
+/// 9112 §8 treats a body shorter than Content-Length as incomplete. A complete
+/// body must match the version named by the head.
+@test
+fn edit_during_send(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    result.unwrap(std.file.write(d, "same.bin", b"x"))
+    result.unwrap(std.file.write(d, "grow.bin", b"x"))
+    let running = start(n, c, tasks, result.unwrap(assets.from_dir(d, list.new())), 4096)
+    let a = running.address
+    let same = replaced_mid_send(d, n, c, a, "same.bin", patterned(16449536, 0), patterned(16449536,
+        1))
+    let grown = replaced_mid_send(d, n, c, a, "grow.bin", patterned(16449536, 0), patterned(
+        20000000, 1))
+    finish(take running)
+    if !same {
+        fail("a file rewritten during the send arrived whole with mixed bytes")
+    }
+    holds(grown, "a file that grew during the send arrived whole but cut")
 }
 
 fn gzip_hello() -> Bytes {
@@ -290,8 +352,16 @@ fn embedded_manifest() -> assets.Manifest {
     list.push(mut names, string.from("index.html"))
     let item = assets.Entry(path: take names, fingerprint: string.from("index-2cf24dba.html"),
         media_type: string.from("text/html"), formats: take formats)
-    let mut entries: List[assets.Entry] = list.with_capacity(1)
+    let mut entries: List[assets.Entry] = list.with_capacity(2)
     list.push(mut entries, take item)
+    let mut sample_path: List[String] = list.with_capacity(1)
+    list.push(mut sample_path, "sample.bin")
+    let mut sample_formats: List[assets.Representation] = list.with_capacity(1)
+    list.push(mut sample_formats, assets.representation(Identity, patterned(65536, 0), string.from(
+        "\"sample\"")))
+    list.push(mut entries, assets.Entry(path: take sample_path, fingerprint: string.from(
+        "sample-fingerprint.bin"), media_type: string.from("application/octet-stream"),
+        formats: take sample_formats))
     assets.manifest(take entries)
 }
 
@@ -306,10 +376,11 @@ fn validated(n: Net, c: Clock, address: Addr, method: String, target: String, fi
 
 /// RFC 9110 §14 counts both endpoints: bytes 0-1 of hello are he. The gzip tag
 /// validates only gzip, a weak If-None-Match compares weakly (§13.1.2), the
-/// fingerprinted alias is immutable, and HEAD reports the full length.
+/// fingerprinted alias is immutable, and HEAD reports the full length. The
+/// unaligned range exceeds both the request budget and the connection buffer.
 @test
 fn validators(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
-    let running = start(n, c, tasks, embedded_manifest(), 262144)
+    let running = start(n, c, tasks, embedded_manifest(), 4096)
     let a = running.address
     let ok = validated(n, c, a, "GET", "/index.html", "Range: bytes=0-1\r\n", 206, IDENTITY_TAG,
         "no-cache", "", "2", b"he") && validated(n, c, a, "GET", "/index-2cf24dba.html",
@@ -319,8 +390,15 @@ fn validators(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
         "Accept-Encoding: gzip\r\nIf-None-Match: W/\"3223ab15154bd181c783e5b434b108c68f5798bf10be7eb681faba9b6668bc65\"\r\n",
         304, GZIP_TAG, "no-cache", "gzip", "", b"") && validated(n, c, a, "HEAD", "/index.html",
         "Accept-Encoding: gzip;q=0\r\n", 200, IDENTITY_TAG, "no-cache", "", "5", b"")
+    let range = exchange(n, c, a, "GET", "/sample.bin", "Range: bytes=139-32906\r\n")
+    let range_ok = status(range) == 206 && field_is(range, "Content-Range",
+        "bytes 139-32906/65536") && field_is(range, "Content-Length", "32768") && field_is(range,
+        "Transfer-Encoding", "") && patterned_body_is(range, 139, 32907)
     finish(take running)
-    holds(ok, "a validator, coding or cache directive disagreed with RFC 9110")
+    if !ok {
+        fail("a validator, coding or cache directive disagreed with RFC 9110")
+    }
+    holds(range_ok, "the embedded range did not fit the handler budget or carried the wrong bytes")
 }
 
 const FILM_BYTES: u64 = 2056192
@@ -329,7 +407,7 @@ fn film_byte(at: u64) -> u8 {
     int.narrow(at % 251)
 }
 
-fn film_is(r: Reply, first: u64, end: u64) -> bool {
+fn patterned_body_is(r: Reply, first: u64, end: u64) -> bool {
     let b = body(r)
     if list.len(b) != end - first {
         return false
@@ -374,9 +452,9 @@ fn disk_budget_and_mount(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), (
         "GET", "/other/x", "")) == 404 && status(exchange(n, c, a, "GET", "/vm/assets/r10/x",
         "")) == 404 && status(exchange(n, c, a, "GET", "/vm/assets/r1/missing", "")) == 404
     let whole = exchange(n, c, a, "GET", "/vm/assets/r1/film.mp4", "")
-    let whole_ok = status(whole) == 200 && film_is(whole, 0, FILM_BYTES)
+    let whole_ok = status(whole) == 200 && patterned_body_is(whole, 0, FILM_BYTES)
     let part = exchange(n, c, a, "GET", "/vm/assets/r1/film.mp4", "Range: bytes=32773-92000\r\n")
-    let part_ok = status(part) == 206 && film_is(part, 32773, 92001)
+    let part_ok = status(part) == 206 && patterned_body_is(part, 32773, 92001)
     finish(take running)
     if !mount_ok {
         fail("a request outside the mount reached a file, or a mounted file was missing")

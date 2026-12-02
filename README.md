@@ -73,7 +73,8 @@ with the version the head describes:
 
 So a complete 200 or 206 always carries the bytes its length and ETag describe.
 For a release, keep the directory unchanged and build a manifest for a fresh
-directory. Embedded whole responses share their bytes across requests.
+directory. Whole and ranged embedded responses borrow the same shared bytes
+through `std.http.response_slice` without copying the payload.
 
 ## Caching and ranges
 
@@ -92,10 +93,12 @@ length and omits the body.
 ## Laws
 
 `laws.hirsel` serves a scratch directory over loopback HTTP and checks byte
-ranges against RFC 9110 §14, in-place edits within a 4096-byte handler budget
-(a longer, a shorter and a same-length version each served whole under the
-SHA-256 of its bytes, and 404 for the old fingerprint), strong validators and
-`If-None-Match`, and the build-time memory budget with a non-root mount.
+ranges against RFC 9110 §14, strong validators and `If-None-Match`, and the
+build-time memory budget with a non-root mount. Edits before a request must
+serve the current file under its SHA-256 ETag within a 4096-byte handler
+budget. The old fingerprint must return 404. When the client grows or
+rewrites a file after reading the head, any complete body must match the
+version that head describes.
 
 ## License
 
