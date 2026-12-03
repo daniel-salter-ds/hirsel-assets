@@ -1,0 +1,145 @@
+fn site_file(path: Bytes) -> Option[assets.SiteAsset] {
+    if path == b"/" || path == b"/big" {
+        return Some(assets.SiteAsset(name: "app.js", content_type: "text/javascript"))
+    }
+    None
+}
+
+type SiteJob: send {
+    listener: Listener,
+    clock: Clock,
+    site: assets.Site
+}
+
+fn serve_site_once(take job: SiteJob) waits {
+    let SiteJob(listener: take listener, clock: c, site: take site) = take job
+    let mut incoming = take listener
+    let deadline = clock.deadline_after_ms(host.mono_ns(c), 20000)
+    let until = At(c, deadline)
+    let (take socket, _) = result.unwrap(host.accept(mut incoming, until))
+    let (take input, take output) = net.split(take socket)
+    let mut reader = take input
+    let mut writer = take output
+    let mut wire: Bytes = list.with_capacity(std.http1.HEAD_MAX)
+    let mut parsed = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    loop {
+        match std.http1.resume(wire, mut parsed, mut cursor) {
+            Complete => break,
+            Partial => {},
+            _ => fail("invalid site law request"),
+        }
+        let room = list.capacity(wire) - list.len(wire)
+        if result.unwrap(host.recv_bounded(mut reader, mut wire, room, until)) == 0 {
+            fail("incomplete site law request")
+        }
+    }
+    let method = list.slice(wire, parsed.method.start, parsed.method.end)
+    let target = list.slice(wire, parsed.target.start, parsed.target.end)
+    let reply = if target == b"/ready" {
+        result.unwrap(assets.static_response(false, "application/json", b"null"))
+    } else {
+        result.unwrap(assets.respond_site(method, target, site, None))
+    }
+    let mut scratch: Bytes = list.with_capacity(8192)
+    result.unwrap(std.http.write_stream_response(mut writer, mut scratch, reply, parsed.version,
+        method == b"HEAD", c, deadline, None))
+}
+
+fn site_exchange(n: Net, c: Clock, tasks: Tasks, site: assets.Site, method: String,
+    target: String) -> Reply waits {
+    let (take listener, address) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let child = task.spawn(tasks, bytes 65536,
+        SiteJob(listener: take listener, clock: c, site: clone(site)), serve_site_once)
+    let reply = exchange(n, c, address, method, target, "")
+    result.unwrap(task.join(take child))
+    take reply
+}
+
+fn site_headers(r: Reply, content_type: String, length: String) -> bool {
+    field_is(r, "Connection", "close") && field_is(r, "Cache-Control", "no-store") && field_is(r,
+        "X-Content-Type-Options", "nosniff") && field_is(r, "Content-Type", content_type) &&
+        field_is(r, "Content-Length", length)
+}
+
+@test
+fn site_live_release_and_head(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    result.unwrap(std.dir.create_dir(d, "web"))
+    result.unwrap(std.file.write(d, "web/app.js", b"first build"))
+    result.unwrap(std.file.write(d, "app.js", b"at root"))
+    for prefix in ["", ".", "./", "web", "web/"] {
+        let site = assets.Site(dir: host.read_only(d), path: string.from(prefix), find: site_file,
+            sdk: false)
+        let expected = if prefix == "web" || prefix == "web/" {
+            b"first build"
+        } else {
+            b"at root"
+        }
+        let reply = site_exchange(n, c, tasks, site, "GET", "/?q=1#fragment")
+        if status(reply) != 200 || body(reply) != expected {
+            fail("the site's configured directory or request path selected the wrong file")
+        }
+    }
+    let site = assets.Site(dir: host.read_only(d), path: "web/", find: site_file, sdk: false)
+    let head = site_exchange(n, c, tasks, site, "HEAD", "/")
+    let raw = site_exchange(n, c, tasks, site, "HEAD", "/ready")
+    if status(head) != 200 || !site_headers(head, "text/javascript", "11") || body(head) != b"" ||
+        status(raw) != 503 || !site_headers(raw, "application/json", "4") || body(raw) != b"" {
+        fail("HEAD lost response framing, content policy, or body suppression")
+    }
+    let raw_get = site_exchange(n, c, tasks, site, "GET", "/ready")
+    if status(raw_get) != 503 || body(raw_get) != b"null" {
+        fail("the readiness response body or status was lost")
+    }
+    result.unwrap(std.dir.remove_all(d, "web"))
+    let missing = site_exchange(n, c, tasks, site, "GET", "/")
+    if status(missing) != 404 || body(missing) != b"" {
+        fail("the removed release still served a response")
+    }
+    result.unwrap(std.dir.create_dir(d, "web"))
+    let film = patterned(1048576, 51)
+    result.unwrap(std.file.write(d, "web/app.js", film))
+    let streamed = site_exchange(n, c, tasks, site, "GET", "/big")
+    holds(status(streamed) == 200 && site_headers(streamed, "text/javascript", "1048576") && body(
+        streamed) == film, "the replaced release did not stream the new bytes")
+}
+
+@test
+fn site_sdk_inventory(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    result.unwrap(std.dir.create_dir(d, "sdk"))
+    result.unwrap(std.dir.create_dir(d, "sdk/lib"))
+    result.unwrap(std.dir.create_dir(d, "sdk/lib/nested"))
+    result.unwrap(std.file.write(d, "sdk/lib/modules.json",
+        b"[\"nested/code.js\",\"thing.wasm\",\"manifest.json\"]"))
+    result.unwrap(std.file.write(d, "sdk/lib/nested/code.js", b"export const x = 1"))
+    result.unwrap(std.file.write(d, "sdk/lib/thing.wasm", b"\x00asm"))
+    result.unwrap(std.file.write(d, "sdk/lib/manifest.json", b"{}"))
+    result.unwrap(std.file.write(d, "sdk/lib/unlisted.js", b"private"))
+    let site = assets.Site(dir: host.read_only(d), path: ".", find: site_file, sdk: true)
+    let code = site_exchange(n, c, tasks, site, "GET", "/sdk/lib/nested/code.js?v=1")
+    let wasm = site_exchange(n, c, tasks, site, "GET", "/sdk/lib/thing.wasm")
+    let manifest = site_exchange(n, c, tasks, site, "GET", "/sdk/lib/manifest.json")
+    if status(code) != 200 || body(code) != b"export const x = 1" || !site_headers(code,
+        "text/javascript; charset=utf-8", "18") || status(wasm) != 200 || body(wasm) !=
+        b"\x00asm" || !site_headers(wasm, "application/wasm", "4") || status(manifest) != 200 ||
+        body(manifest) != b"{}" || !site_headers(manifest, "application/json", "2") {
+        fail("the SDK inventory did not serve its listed modules and metadata")
+    }
+    for target in ["/sdk/lib/modules.json", "/sdk/lib/unlisted.js", "/sdk/other/unlisted.js",
+        "/sdk/lib/nested/../unlisted.js", "/sdk/lib/%2e%2e/unlisted.js",
+        "/sdk/lib/nested%2fcode.js", "/sdk/lib/%00.js", "/sdk/lib/nested%5ccode.js"] {
+        let refused = site_exchange(n, c, tasks, site, "GET", target)
+        if status(refused) != 404 || body(refused) != b"" {
+            fail("an unlisted or invalid SDK path reached a file")
+        }
+    }
+    let post = site_exchange(n, c, tasks, site, "POST", "/sdk/lib/nested/code.js")
+    let disabled = assets.Site(dir: host.read_only(d), path: ".", find: site_file, sdk: false)
+    if status(post) != 404 || status(
+        site_exchange(n, c, tasks, disabled, "GET", "/sdk/lib/nested/code.js")) != 404 {
+        fail("the site served an SDK file without an eligible method or enabled mount")
+    }
+    result.unwrap(std.file.write(d, "sdk/lib/modules.json", b"[\"unlisted.js\",]"))
+    let broken = site_exchange(n, c, tasks, site, "GET", "/sdk/lib/unlisted.js")
+    holds(status(broken) == 500 && body(broken) == b"", "a malformed inventory selected a file")
+}

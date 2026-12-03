@@ -62,7 +62,7 @@ fn conformance_ranges_and_if_range(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Re
     // 3. Invalid / multi-range / unsupported-unit / HEAD ranges are ignored per RFC 9110 §14.2 -> 200.
     // Includes Go TestServeFileRejectsInvalidSuffixLengths malformed forms (`--6`, `-6-`, `bytes=`)
     // and tower-http multipart/bad-format/HEAD cases.
-    let ignored_ranges: Inline[String, 10] =[
+    let ignored_ranges: Inline[String, 10] = [
         "Range: bad_format\r\n",
         "Range: items=0-2\r\n",
         "Range: bytes=\r\n",
@@ -82,8 +82,8 @@ fn conformance_ranges_and_if_range(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Re
         }
     }
     let head_range = exchange(n, c, a, "HEAD", "/alpha.txt", "Range: bytes=0-2\r\n")
-    if status(head_range) != 200 || !field_is(head_range, "Content-Length", "10") || list.len(body(
-        head_range)) != 0 || !field_is(head_range, "Content-Range", "") {
+    if status(head_range) != 200 || !field_is(head_range, "Content-Length", "10") || list.len(
+        body(head_range)) != 0 || !field_is(head_range, "Content-Range", "") {
         fail("HEAD with Range must return 200 with full length and empty body")
     }
     // 4. If-Range strong comparison (tower-http if_range_*).
@@ -118,8 +118,8 @@ fn conformance_conditional_etag_and_negotiation(n: Net, c: Clock, tasks: Tasks) 
     // Embedded manifest with Identity, Gzip, and Brotli representations.
     let id_rep = assets.representation(Identity, b"hello", string.from(IDENTITY_TAG))
     let gz_rep = assets.representation(Gzip, gzip_hello(), string.from(GZIP_TAG))
-    let br_rep = assets.representation(Brotli, b"\x0b\x02\x80hello\x03", string.from(
-        "\"brotli-tag\""))
+    let br_rep = assets.representation(Brotli, b"\x0b\x02\x80hello\x03",
+        string.from("\"brotli-tag\""))
     let mut formats: List[assets.Representation] = list.with_capacity(3)
     list.push(mut formats, take id_rep)
     list.push(mut formats, take gz_rep)
@@ -127,8 +127,9 @@ fn conformance_conditional_etag_and_negotiation(n: Net, c: Clock, tasks: Tasks) 
     let mut path: List[String] = list.with_capacity(1)
     list.push(mut path, "doc.txt")
     let mut entries: List[assets.Entry] = list.with_capacity(1)
-    list.push(mut entries, assets.Entry(path: take path, fingerprint: string.from(
-        "doc-2cf24dba.txt"), media_type: string.from("text/plain"), formats: take formats))
+    list.push(mut entries, assets.Entry(path: take path,
+        fingerprint: string.from("doc-2cf24dba.txt"), media_type: string.from("text/plain"),
+        formats: take formats))
     let running = start(n, c, tasks, assets.manifest(take entries), 65536)
     let a = running.address
     // 1. If-None-Match wildcard, list, weak W/, lowercase w/ (Go TestScanETag), malformed, multi-header.
@@ -214,7 +215,7 @@ fn conformance_path_traversal_canonicalization_and_symlinks(d: Dir, n: Net, c: C
     }
     // 2. Traversal, dot segments, null byte, Windows drive/backslash, trailing slash on file,
     // and bare directory paths must NEVER succeed or leak secret.txt.
-    let unsafe_targets: Inline[String, 15] =[
+    let unsafe_targets: Inline[String, 15] = [
         "/../secret.txt",
         "/sub/../../secret.txt",
         "/%2e%2e/secret.txt",

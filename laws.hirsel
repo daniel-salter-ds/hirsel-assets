@@ -11,7 +11,11 @@ fn holds(ok: bool, take why: String) -> Result[(), ()] {
 
 fn asset_reply(req: std.http.Request, scratch: Region, mut out: std.http.Responder,
     state: assets.Manifest) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    Ok(Reply(assets.respond(req, state)?))
+    let mut reply = assets.respond(req, state)?
+    if std.http.response_status(reply) == 404 {
+        std.http.header(mut reply, b"X-Asset-Miss", b"1")?
+    }
+    Ok(Reply(take reply))
 }
 
 type Server: send {
@@ -94,8 +98,8 @@ fn exchange_with(n: Net, c: Clock, address: Addr, method: String, target: String
     let raw = string.as_bytes(ask)
     let mut sent: u64 = 0
     while sent < list.len(raw) {
-        let count = result.unwrap(host.send_pair(mut output, list.slice(raw, sent, list.len(raw)),
-            b"", until))
+        let count = result.unwrap(
+            host.send_pair(mut output, list.slice(raw, sent, list.len(raw)), b"", until))
         if count == 0 {
             fail("request not sent")
         }
@@ -144,8 +148,8 @@ fn body(r: Reply) -> View[Bytes] in r {
 fn field(r: Reply, name: String) -> Option[View[Bytes]] in r {
     for i in 0u64 .. r.head.count {
         let f = r.head.fields[i]
-        if std.http1.equal_ascii(list.slice(r.wire, f.name.start, f.name.end), string.as_bytes(
-            name)) {
+        if std.http1.equal_ascii(list.slice(r.wire, f.name.start, f.name.end),
+            string.as_bytes(name)) {
             return Some(list.slice(r.wire, f.value.start, f.value.end))
         }
     }
@@ -171,9 +175,10 @@ fn decimal(n: u64) -> String {
 fn media_range(n: Net, c: Clock, address: Addr, asset_path: String, fields: String, status_is: u16,
     range: String, payload: Bytes) -> bool waits {
     let r = exchange(n, c, address, "GET", asset_path, fields)
-    status(r) == status_is && body(r) == payload && field_is(r, "Content-Length", decimal(list.len(
-        payload))) && (status_is == 416 || field_is(r, "Content-Type", "audio/mpeg")) && field_is(r,
-        "Accept-Ranges", "bytes") && (range == "" || field_is(r, "Content-Range", range))
+    status(r) == status_is && body(r) == payload && field_is(r, "Content-Length",
+        decimal(list.len(payload))) && (status_is == 416 || field_is(r, "Content-Type",
+        "audio/mpeg")) && field_is(r, "Accept-Ranges", "bytes") && (range == "" || field_is(r,
+        "Content-Range", range))
 }
 
 /// RFC 9110 §14: positions are zero-based and inclusive. A five-byte file ends at 4.
@@ -237,8 +242,8 @@ fn served(d: Dir, n: Net, c: Clock, address: Addr, asset_path: String, name: Str
     })
     list.push(mut tag, b'"')
     let r = exchange(n, c, address, "GET", asset_path, "")
-    if status(r) != 200 || body(r) != expected || !field_is(r, "Content-Length", decimal(list.len(
-        expected))) {
+    if status(r) != 200 || body(r) != expected || !field_is(r, "Content-Length",
+        decimal(list.len(expected))) {
         return None
     }
     if field(r, "ETag")? != tag {
@@ -274,8 +279,8 @@ fn dir_edit(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
         fail("the hashed version was not served")
     }
     let mut alias = string.from("/sdk/entries-")
-    string.push(mut alias, result.unwrap(string.from_utf8(std.http.copy_bytes(list.slice(first, 1,
-        9)))))
+    string.push(mut alias,
+        result.unwrap(string.from_utf8(std.http.copy_bytes(list.slice(first, 1, 9)))))
     string.push(mut alias, ".js")
     if served(d, n, c, a, alias, name) == None {
         fail("the fingerprinted name did not serve the hashed version")
@@ -305,8 +310,8 @@ fn replaced_mid_send(d: Dir, n: Net, c: Clock, address: Addr, name: String, take
     let mut url = string.from("/")
     string.push(mut url, name)
     let length = list.len(before)
-    let r = exchange_with(n, c, address, "GET", url, "", length + 65536, Some(Edit(d,
-        name: string.from(name), data: take after)))
+    let r = exchange_with(n, c, address, "GET", url, "", length + 65536,
+        Some(Edit(d, name: string.from(name), data: take after)))
     status(r) == 200 && field_is(r, "Content-Length", decimal(length)) && (list.len(body(r)) <
         length || body(r) == before)
 }
@@ -322,10 +327,10 @@ fn edit_during_send(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] wa
     result.unwrap(std.file.write(d, "grow.bin", b"x"))
     let running = start(n, c, tasks, result.unwrap(assets.from_dir(d, list.new())), 4096)
     let a = running.address
-    let same = replaced_mid_send(d, n, c, a, "same.bin", patterned(16449536, 0), patterned(16449536,
-        1))
-    let grown = replaced_mid_send(d, n, c, a, "grow.bin", patterned(16449536, 0), patterned(
-        20000000, 1))
+    let same = replaced_mid_send(d, n, c, a, "same.bin", patterned(16449536, 0),
+        patterned(16449536, 1))
+    let grown = replaced_mid_send(d, n, c, a, "grow.bin", patterned(16449536, 0),
+        patterned(20000000, 1))
     finish(take running)
     if !same {
         fail("a file rewritten during the send arrived whole with mixed bytes")
@@ -357,11 +362,11 @@ fn embedded_manifest() -> assets.Manifest {
     let mut sample_path: List[String] = list.with_capacity(1)
     list.push(mut sample_path, "sample.bin")
     let mut sample_formats: List[assets.Representation] = list.with_capacity(1)
-    list.push(mut sample_formats, assets.representation(Identity, patterned(65536, 0), string.from(
-        "\"sample\"")))
-    list.push(mut entries, assets.Entry(path: take sample_path, fingerprint: string.from(
-        "sample-fingerprint.bin"), media_type: string.from("application/octet-stream"),
-        formats: take sample_formats))
+    list.push(mut sample_formats,
+        assets.representation(Identity, patterned(65536, 0), string.from("\"sample\"")))
+    list.push(mut entries, assets.Entry(path: take sample_path,
+        fingerprint: string.from("sample-fingerprint.bin"),
+        media_type: string.from("application/octet-stream"), formats: take sample_formats))
     assets.manifest(take entries)
 }
 
@@ -448,9 +453,10 @@ fn disk_budget_and_mount(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), (
     let running = start(n, c, tasks, take files, 4096)
     let a = running.address
     let mounted = exchange(n, c, a, "GET", "/vm/assets/r1/x", "")
-    let mount_ok = status(mounted) == 200 && body(mounted) == b"mounted" && status(exchange(n, c, a,
-        "GET", "/other/x", "")) == 404 && status(exchange(n, c, a, "GET", "/vm/assets/r10/x",
-        "")) == 404 && status(exchange(n, c, a, "GET", "/vm/assets/r1/missing", "")) == 404
+    let mount_ok = status(mounted) == 200 && body(mounted) == b"mounted" && status(
+        exchange(n, c, a, "GET", "/other/x", "")) == 404 && status(
+        exchange(n, c, a, "GET", "/vm/assets/r10/x", "")) == 404 && status(
+        exchange(n, c, a, "GET", "/vm/assets/r1/missing", "")) == 404
     let whole = exchange(n, c, a, "GET", "/vm/assets/r1/film.mp4", "")
     let whole_ok = status(whole) == 200 && patterned_body_is(whole, 0, FILM_BYTES)
     let part = exchange(n, c, a, "GET", "/vm/assets/r1/film.mp4", "Range: bytes=32773-92000\r\n")
@@ -460,4 +466,68 @@ fn disk_budget_and_mount(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), (
         fail("a request outside the mount reached a file, or a mounted file was missing")
     }
     holds(whole_ok && part_ok, "a streamed disk body or range carried the wrong bytes")
+}
+
+fn shell_is(r: Reply, expected: Bytes) -> bool {
+    status(r) == 200 && body(r) == expected && field_is(r, "Cache-Control", "no-cache") && field_is(
+        r, "Content-Type", "text/html") && field_is(r, "X-Content-Type-Options", "nosniff") &&
+        field_is(r, "X-Asset-Miss", "")
+}
+
+@test
+fn spa_fallback_and_status(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    result.unwrap(std.file.write(d, "index.html", b"root"))
+    result.unwrap(std.file.write(d, "200.html", b"hello"))
+    result.unwrap(std.file.write(d, "help", b"exact match"))
+    let files = result.unwrap(assets.from_dir(d, list.new()))
+    let running = start(n, c, tasks, take files, 4096)
+    let a = running.address
+    if !shell_is(exchange(n, c, a, "GET", "/", ""), b"root") || !shell_is(
+        exchange(n, c, a, "GET", "/docs/intro?q=1", ""), b"hello") {
+        fail("the mount root and extensionless route did not serve their respective SPA shells")
+    }
+    let exact = exchange(n, c, a, "GET", "/help", "")
+    let conditional = exchange(n, c, a, "GET", "/docs/intro",
+        "If-None-Match: W/\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\"\r\n")
+    let head = exchange(n, c, a, "HEAD", "/docs/intro", "")
+    if status(exact) != 200 || body(exact) != b"exact match" || status(conditional) != 304 || body(
+        conditional) != b"" || !field_is(conditional, "ETag", IDENTITY_TAG) || !field_is(
+        conditional, "Cache-Control", "no-cache") || !field_is(conditional, "X-Asset-Miss", "") ||
+        status(head) != 200 || body(head) != b"" || !field_is(head, "Content-Length", "5") {
+        fail("falling back did not preserve exact matches, validation or HEAD semantics")
+    }
+    for target in ["/missing.js", "/.env", "/docs/.hidden", "/%2f", "/%00", "/%5c"] {
+        let miss = exchange(n, c, a, "GET", target, "")
+        if status(miss) != 404 || body(miss) != b"" || !field_is(miss, "X-Asset-Miss", "1") {
+            fail("an ineligible target reached the SPA or did not report a miss")
+        }
+    }
+    finish(take running)
+    result.unwrap(std.file.remove(d, "index.html"))
+    let shell_server = start(n, c, tasks, result.unwrap(assets.from_dir(d, list.new())), 4096)
+    let shell_addr = shell_server.address
+    let only_shell = shell_is(exchange(n, c, shell_addr, "GET", "/", ""), b"hello") && shell_is(
+        exchange(n, c, shell_addr, "GET", "/docs/intro", ""), b"hello")
+    finish(take shell_server)
+    if !only_shell {
+        fail("the alternate shell did not cover the root without an index")
+    }
+    result.unwrap(std.file.remove(d, "200.html"))
+    result.unwrap(std.file.write(d, "index.html", b"only index"))
+    let mut mount: List[String] = list.new()
+    list.push(mut mount, "sub")
+    let mounted_files = result.unwrap(assets.from_dir(d, take mount))
+    let mount_server = start(n, c, tasks, take mounted_files, 4096)
+    let mount_addr = mount_server.address
+    let mounted = shell_is(exchange(n, c, mount_addr, "GET", "/sub", ""), b"only index") &&
+        shell_is(exchange(n, c, mount_addr, "GET", "/sub/", ""), b"only index") && shell_is(
+        exchange(n, c, mount_addr, "GET", "/sub/docs/intro", ""), b"only index")
+    for target in ["/", "/submarine", "/other/route", "/sub/missing.css"] {
+        let miss = exchange(n, c, mount_addr, "GET", target, "")
+        if status(miss) != 404 || !field_is(miss, "X-Asset-Miss", "1") {
+            fail("the mounted shell caught a request outside its scope")
+        }
+    }
+    finish(take mount_server)
+    holds(mounted, "the only index did not serve the mount root and its extensionless routes")
 }

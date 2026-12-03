@@ -1,0 +1,186 @@
+/// A file selected by a site's route callback.
+pub type SiteAsset {
+    name: String,
+    content_type: String
+}
+
+/// Maps selected request paths to public files in a live release directory.
+/// Use a stable parent grant so replacing the directory takes effect on the next request.
+pub type Site: send {
+    dir: Dir,
+    path: String,
+    find: fn(Bytes) -> Option[SiteAsset],
+    sdk: bool
+}
+
+fn site_path(base: String) -> View[String] in base noalloc {
+    let raw = string.as_bytes(base)
+    let mut end = list.len(raw)
+    while end > 0 && raw[end - 1] == b'/' {
+        end -= 1
+    }
+    let trimmed = string.slice(base, 0, end)
+    if trimmed == "." {
+        string.slice(base, 0, 0)
+    } else {
+        trimmed
+    }
+}
+
+fn safe_module_path(path: String, slash: bool) -> bool noalloc {
+    let mut substantive = false
+    for byte in string.as_bytes(path) {
+        if (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' &&
+            byte <= b'9') || byte == b'_' || byte == b'-' {
+            substantive = true
+        } else if byte == b'/' && slash && substantive {
+            substantive = false
+        } else if byte != b'.' {
+            return false
+        }
+    }
+    substantive
+}
+
+fn read_modules(text: String, mut cursor: std.json.Cursor) -> Result[List[String], std.json.Error] {
+    let mut modules: List[String] = list.new()
+    std.json.list_of(mut modules, text, mut cursor, fn(s: String, mut c: std.json.Cursor) -> Result[
+        String, std.json.Error] {
+        let mut module = string.new()
+        std.json.read_string(mut module, s, mut c)?
+        Ok(take module)
+    })?
+    Ok(take modules)
+}
+
+fn sdk_asset(root: Dir, base: String, path: Bytes) -> Result[Option[SiteAsset], ()] waits {
+    if list.len(path) <= 5 || list.slice(path, 0, 5) != b"/sdk/" {
+        return Ok(None)
+    }
+    let suffix = list.slice(path, 5, list.len(path))
+    let Ok(take route) = string.from_utf8(std.http.copy_bytes(suffix)) else {
+        return Ok(None)
+    }
+    let Some((package, module)) = string.split_once(route, "/") else {
+        return Ok(None)
+    }
+    if !safe_module_path(package, false) || !safe_module_path(module, true) {
+        return Ok(None)
+    }
+    let content_type = if string.ends_with(module, ".js") {
+        "text/javascript; charset=utf-8"
+    } else if module == "manifest.json" || module == "modules.json" {
+        "application/json"
+    } else if string.ends_with(module, ".wasm") {
+        "application/wasm"
+    } else {
+        return Ok(None)
+    }
+    let mut folder = string.from("sdk/")
+    string.push(mut folder, package)
+    let mut inventory = string.from(base)
+    std.path.join(mut inventory, folder) ?=> |_| ()
+    string.push(mut inventory, "/modules.json")
+    let mut text = string.new()
+    match std.file.read_string_bounded(root, mut text, inventory, 65536u64) {
+        Ok(()) => {},
+        Error(ReadError(Io(NotFound))) => return Ok(None),
+        Error(_) => return Error(()),
+    }
+    let modules = std.json.decode(text, read_modules) ?=> |_| ()
+    for name in modules {
+        if name == module {
+            std.path.join(mut folder, module) ?=> |_| ()
+            return Ok(Some(SiteAsset(name: take folder, content_type)))
+        }
+    }
+    Ok(None)
+}
+
+fn site_fields(mut reply: std.http.Response, content_type: String) -> Result[(),
+    std.http.HandlerError] {
+    field(mut reply, "Cache-Control", "no-store")?
+    media_fields(mut reply, content_type)
+}
+
+/// Builds a fixed-size readiness response for an ordinary HTTP or pre-upgrade writer.
+pub fn static_response(ready: bool, content_type: String, take body: Bytes) -> Result[
+    std.http.Response, std.http.HandlerError] {
+    let mut reply = std.http.response(if ready {
+        200
+    } else {
+        503
+    }, take body, true)?
+    site_fields(mut reply, content_type)?
+    Ok(take reply)
+}
+
+fn site_failed(report: Option[Stderr], line: String) -> Result[std.http.Response,
+    std.http.HandlerError] waits {
+    if let Some(errors) = report {
+        let _ = stderr.write(errors, line)
+    }
+    std.http.response(500, b"", true)
+}
+
+fn target_path(target: Bytes) -> View[Bytes] in target noalloc {
+    for i in 0u64 .. list.len(target) {
+        if target[i] == b'?' || target[i] == b'#' {
+            return list.slice(target, 0, i)
+        }
+    }
+    view target
+}
+
+/// Builds the site's fixed-length GET or HEAD response. Selection
+/// sees the origin-form path without its query or fragment. The connection owns
+/// HEAD body suppression and transmission via std.http.write_stream_response.
+pub fn respond_site(method: Bytes, target: Bytes, site: Site, report: Option[Stderr]) -> Result[
+    std.http.Response, std.http.HandlerError] waits {
+    let path = target_path(target)
+    if method != b"GET" && method != b"HEAD" || list.len(path) == 0 || path[0] != b'/' {
+        return std.http.response(404, b"", true)
+    }
+    let mut segments: List[String] = list.new()
+    match std.router.request_segments(mut segments, path) {
+        Error(BadTarget) => return std.http.response(404, b"", true),
+        Error(TargetCapacity(asked, room)) => return Error(
+            Allocation(Capacity(requested: asked, available: room))),
+        Ok(()) => {},
+    }
+    if public_path_end(segments) == None {
+        return std.http.response(404, b"", true)
+    }
+    let base = site_path(site.path)
+    if string.starts_with(site.path, "/") || base != "" && !std.path.is_valid(base) {
+        return site_failed(report, "assets: invalid site directory\n")
+    }
+    let root = host.read_only(site.dir)
+    let found = isolate(scoped fn() -> Option[SiteAsset] {
+        (site.find)(path)
+    })
+    let asset = match take found {
+        Ok(Ok(Some(take item))) => take item,
+        Ok(Ok(None)) if site.sdk => match sdk_asset(root, base, path) {
+            Ok(Some(take item)) => take item,
+            Ok(None) => return std.http.response(404, b"", true),
+            Error(_) => return site_failed(report,
+                "assets: could not read the SDK module manifest\n"),
+        },
+        Ok(Ok(None)) => return std.http.response(404, b"", true),
+        _ => return site_failed(report, "assets: could not select site file\n"),
+    }
+    let mut name = string.from(base)
+    if let Error(_) = std.path.join(mut name, asset.name) {
+        return site_failed(report, "assets: invalid site file path\n")
+    }
+    match std.dir.stat(root, name) {
+        Ok(Stat(kind: File, size, modified_ns, ..)) => {
+            let mut reply = disk_payload(200, root, take name, size, modified_ns, 0, size)?
+            site_fields(mut reply, asset.content_type)?
+            Ok(take reply)
+        },
+        Error(NotFound) => std.http.response(404, b"", true),
+        _ => site_failed(report, "assets: could not stat regular site file\n"),
+    }
+}
