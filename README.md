@@ -26,11 +26,10 @@ serves at `/vm/assets/r1/x`. Pass `list.new()` to mount at `/`.
 The builder walks subdirectories and assigns a media type by file extension,
 ignoring ASCII case. Unknown extensions use `application/octet-stream`. A read
 failure, symbolic link, or collision between an original and fingerprinted URL
-fails the build. For text, JavaScript, JSON, SVG and WebAssembly, place a gzip
-file beside its original at build time (`gzip -nk style.css` produces
-`style.css.gz`). That sibling serves as the gzip representation of the original
-URL, which keeps compression off the request path and permits byte ranges over
-the encoded representation.
+fails the build. For text, JavaScript, JSON, SVG and WebAssembly, place optional
+`.gz` and `.br` siblings beside the original at build time. The server negotiates
+gzip, Brotli and identity on the original URL and serves byte ranges over the
+selected representation.
 
 ## Serving
 
@@ -60,9 +59,8 @@ with 500.
 This check is the whole mechanism, so `hirsel dev` and other long-running
 servers need no file watcher. Two limits follow from what a version is. An edit
 that keeps the size and lands in the same file system timestamp tick as the
-hashed version is not seen. A gzip sibling is its own file, so after editing
-`style.css` regenerate `style.css.gz`, or a client that accepts gzip keeps
-getting the old sibling.
+hashed version is not seen. Regenerate compressed siblings after editing the
+original. Each sibling has its own validator and file version.
 
 The connection opens the file under the manifest's read-only grant and sends its
 byte span through its existing output buffer. `std.http` compares the open file

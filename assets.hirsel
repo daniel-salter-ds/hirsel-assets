@@ -22,13 +22,20 @@ pub type Entry: shareable + send {
     formats: List[Representation]
 }
 
-pub opaque type Manifest: shareable + send {
-    mount: List[String],
-    entries: List[Entry]
+type DiskIndex: shareable + send {
+    paths: Map[List[String], (u64, bool)],
+    index_html: Option[u64],
+    spa_html: Option[u64]
 }
 
-pub fn manifest(take entries: List[Entry]) -> Manifest {
-    Manifest(mount: list.new(), entries: take entries)
+pub opaque type Manifest: shareable + send {
+    mount: List[String],
+    entries: List[Entry],
+    disk: Option[DiskIndex]
+}
+
+pub fn manifest(take entries: List[Entry]) -> Manifest noalloc {
+    Manifest(mount: list.new(), entries: take entries, disk: None)
 }
 
 fn file_type(name: String) -> (String, bool) {
@@ -148,8 +155,8 @@ fn version_now(indexed: Representation) -> Result[Option[Representation], IoErro
     }
 }
 
-fn gzip_sidecar(root: Dir, name: String) -> Result[bool, IoError] waits {
-    if !string.ends_with(name, ".gz") {
+fn is_sidecar(root: Dir, name: String) -> Result[bool, IoError] waits {
+    if !string.ends_with(name, ".gz") && !string.ends_with(name, ".br") {
         return Ok(false)
     }
     let base = string.slice(name, 0, string.byte_len(name) - 3)
@@ -165,15 +172,50 @@ fn gzip_sidecar(root: Dir, name: String) -> Result[bool, IoError] waits {
     }
 }
 
+fn add_sidecar(root: Dir, name: String, suffix: String, coding: Coding, mut formats: List[
+    Representation]) -> Result[(), BuildError] waits {
+    let mut sidecar = string.from(name)
+    string.push(mut sidecar, suffix)
+    match std.dir.stat(root, sidecar) {
+        Ok(Stat(kind: File, ..)) => {
+            let encoded = disk_representation(root, sidecar, coding,
+                STARTUP_BLOCK) ?=> |e| AssetRead(
+                std.dir.WalkError(path: string.from(sidecar), error: Io(e)))
+            list.push(mut formats, take encoded)
+        },
+        Error(NotFound) => {},
+        Ok(Stat(kind: Symlink, ..)) => return Error(AssetSymlink(take sidecar)),
+        Ok(_) => {},
+        Error(e) => return Error(AssetRead(std.dir.WalkError(path: take sidecar, error: Io(e)))),
+    }
+    Ok(())
+}
+
+fn insert_path(mut paths: Map[List[String], (u64, bool)], take parts: List[String], entry: u64,
+    immutable: bool) -> Result[(), BuildError] {
+    if map.contains(paths, parts) {
+        let mut url = string.new()
+        string.join(mut url, parts, "/")
+        return Error(UrlCollision(take url))
+    }
+    map.insert(mut paths, take parts, (entry, immutable))
+    Ok(())
+}
+
+fn root_index(paths: Map[List[String], (u64, bool)], name: String) -> Option[u64] {
+    let (entry, _) = map.get(paths, [string.from(name)])?
+    Some(entry)
+}
+
 /// Indexes an immutable release directory at the given decoded URL path segments.
-/// An empty mount places the files at the root. An optional .gz sibling supplies
-/// a compressible file's gzip representation. Files are hashed at startup and streamed on demand.
+/// An empty mount places the files at the root. Optional .gz and .br siblings supply
+/// compressed representations. Files are hashed at startup and streamed on demand.
 /// A file whose size or modification time changed is hashed again for the response.
 pub fn from_dir(directory: Dir, take mount: List[String]) -> Result[Manifest, BuildError] waits {
     let root = host.read_only(directory)
     let mut walk = std.dir.walk(root, None)
     let mut entries: List[Entry] = list.new()
-    let mut urls: std.set.Set[String] = std.set.new()
+    let mut paths: Map[List[String], (u64, bool)] = map.new()
     while let Some(take file_entry) = std.dir.next(mut walk) ?=> AssetRead {
         let std.dir.Entry(name: take name, kind) = take file_entry
         match kind {
@@ -181,7 +223,7 @@ pub fn from_dir(directory: Dir, take mount: List[String]) -> Result[Manifest, Bu
             File => {},
             _ => continue,
         }
-        let sidecar_file = gzip_sidecar(root, name) ?=> |e| AssetRead(
+        let sidecar_file = is_sidecar(root, name) ?=> |e| AssetRead(
             std.dir.WalkError(path: string.from(name), error: Io(e)))
         if sidecar_file {
             continue
@@ -189,51 +231,37 @@ pub fn from_dir(directory: Dir, take mount: List[String]) -> Result[Manifest, Bu
         let identity = disk_representation(root, name, Identity, STARTUP_BLOCK) ?=> |e| AssetRead(
             std.dir.WalkError(path: string.from(name), error: Io(e)))
         let alias = fingerprint(name, identity.etag)
-        if !std.set.insert(mut urls, string.from(name)) {
-            return Error(UrlCollision(take name))
-        }
-        if alias != std.path.name(name) {
-            let mut url = string.from(
-                string.slice(name, 0, string.byte_len(name) - string.byte_len(std.path.name(name))))
-            string.push(mut url, alias)
-            if std.set.contains(urls, url) {
-                return Error(UrlCollision(take url))
-            }
-            let _ = std.set.insert(mut urls, take url)
-        }
         let mut parts: List[String] = list.new()
         let mut at = 0u64
         while let Some((part, next)) = string.next_split(name, at, "/") {
             list.push(mut parts, string.from(part))
             at = next
         }
+        let entry = list.len(entries)
+        let already_fingerprinted = alias == std.path.name(name)
+        insert_path(mut paths, clone(parts), entry, already_fingerprinted)?
+        if !already_fingerprinted {
+            let mut fingerprinted: List[String] = clone(parts)
+            let _ = list.set(mut fingerprinted, list.len(parts) - 1, string.from(alias))
+            insert_path(mut paths, take fingerprinted, entry, true)?
+        }
         let (take media_type, compress) = file_type(name)
-        let mut formats: List[Representation] = list.with_capacity(2)
+        let mut formats: List[Representation] = list.with_capacity(3)
         if compress {
-            let mut sidecar = string.from(name)
-            string.push(mut sidecar, ".gz")
-            match std.dir.stat(root, sidecar) {
-                Ok(Stat(kind: File, ..)) => {
-                    let encoded = disk_representation(root, sidecar, Gzip,
-                        STARTUP_BLOCK) ?=> |e| AssetRead(
-                        std.dir.WalkError(path: string.from(sidecar), error: Io(e)))
-                    list.push(mut formats, take encoded)
-                },
-                Error(NotFound) => {},
-                Ok(Stat(kind: Symlink, ..)) => return Error(AssetSymlink(take sidecar)),
-                Ok(_) => {},
-                Error(e) => return Error(
-                    AssetRead(std.dir.WalkError(path: take sidecar, error: Io(e)))),
-            }
+            add_sidecar(root, name, ".gz", Gzip, mut formats)?
+            add_sidecar(root, name, ".br", Brotli, mut formats)?
         }
         list.push(mut formats, take identity)
         list.push(mut entries, Entry(path: take parts, fingerprint: take alias,
             media_type: take media_type, formats: take formats))
     }
-    Ok(Manifest(mount: take mount, entries: take entries))
+    let index_html = root_index(paths, "index.html")
+    let spa_html = root_index(paths, "200.html")
+    Ok(Manifest(mount: take mount, entries: take entries,
+        disk: Some(DiskIndex(paths: take paths, index_html, spa_html))))
 }
 
-fn name_kind(item: Entry, requested: List[String]) -> u8 {
+fn name_kind(item: Entry, requested: List[String]) -> u8 noalloc {
     let n = list.len(requested)
     if n == 0 || n != list.len(item.path) {
         return 0
@@ -454,7 +482,31 @@ fn version_reply(req: std.http.Request, item: Entry, selected: Representation, i
     Ok(take reply)
 }
 
+fn find_entry(files: Manifest, path: List[String]) -> Option[(u64, bool)] noalloc {
+    if list.len(path) == 0 {
+        return None
+    }
+    if let Some(disk) = files.disk {
+        return option.copied(map.get(disk.paths, path))
+    }
+    for i in 0u64 .. list.len(files.entries) {
+        let kind = name_kind(files.entries[i], path)
+        if kind != 0 {
+            return Some((i, kind == 2))
+        }
+    }
+    None
+}
+
 fn find_root_entry(files: Manifest, name: String) -> Option[View[Entry]] in files noalloc {
+    if let Some(disk) = files.disk {
+        let entry = if name == "index.html" {
+            disk.index_html
+        } else {
+            disk.spa_html
+        }
+        return list.get(files.entries, entry?)
+    }
     for i in 0u64 .. list.len(files.entries) {
         if list.len(files.entries[i].path) == 1 && files.entries[i].path[0] == name {
             return list.get(files.entries, i)
@@ -509,11 +561,8 @@ pub fn respond(req: std.http.Request, files: Manifest) -> Result[std.http.Respon
     let end = list.len(path)
     if prefix_len <= end && list.slice(path, 0, prefix_len) == files.mount {
         let relative = list.slice(path, prefix_len, end)
-        for item in files.entries {
-            let kind = name_kind(item, relative)
-            if kind != 0 {
-                return file_reply(req, item, kind == 2)
-            }
+        if let Some((entry, immutable)) = find_entry(files, relative) {
+            return file_reply(req, files.entries[entry], immutable)
         }
         if let Some(fallback) = spa_fallback(files, relative) {
             return file_reply(req, fallback, false)

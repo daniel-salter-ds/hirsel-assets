@@ -41,8 +41,8 @@ fn serve(take job: Server) waits {
     cfg.conns_max = 4
     cfg.ip_sockets_max = 4
     cfg.handler_bytes = handler_bytes
-    result.unwrap(std.http.serve_with_stop(Listeners(take listeners), c, tasks, errors, take cfg,
-        result.unwrap(std.router.build(take routes)), take files, take stop))
+    result.unwrap(std.http.serve_with_stop(Listeners(take listeners, None), c, tasks, errors,
+        take cfg, result.unwrap(std.router.build(take routes)), take files, take stop))
 }
 
 type Running {
@@ -530,4 +530,71 @@ fn spa_fallback_and_status(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(),
     }
     finish(take mount_server)
     holds(mounted, "the only index did not serve the mount root and its extensionless routes")
+}
+
+@test
+fn http_dir_asset_exact_path_index(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    result.unwrap(std.dir.create_dir(d, "a"))
+    result.unwrap(std.dir.create_dir(d, "b"))
+    result.unwrap(std.file.write(d, "a/app.js", b"hello"))
+    result.unwrap(std.file.write(d, "b/app.js", b"world"))
+    result.unwrap(std.file.write(d, "b/app-2cf24dba.js", b"hello"))
+    let files = result.unwrap(assets.from_dir(d, ["static"]))
+    let running = start(n, c, tasks, take files, 4096)
+    let cases: List[(String, Bytes, bool)] = [
+        ("/static/a/%61pp.js", b"hello", false),
+        ("/static/a/app-2cf24dba.js", b"hello", true),
+        ("/static/b/app.js", b"world", false),
+        ("/static/b/app-486ea462.js", b"world", true),
+        ("/static/b/app-2cf24dba.js", b"hello", true),
+    ]
+    for (url, expected, immutable) in cases {
+        let reply = exchange(n, c, running.address, "GET", url, "")
+        let cache = if immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }
+        holds(status(reply) == 200 && body(reply) == expected && field_is(reply, "Cache-Control",
+            cache), string.from(url))?
+    }
+    let missing = exchange(n, c, running.address, "GET", "/static/a/app-486ea462.js", "")
+    holds(status(missing) == 404, "cross-directory fingerprint matched")?
+    finish(take running)
+    result.unwrap(std.file.write(d, "a/app-2cf24dba.js", b"hello"))
+    match assets.from_dir(d, list.new()) {
+        Error(UrlCollision(url)) => holds(url == "a/app-2cf24dba.js", "wrong collision path"),
+        _ => fail("expected fingerprint collision"),
+    }
+}
+
+@test
+fn http_dir_asset_brotli_sidecars(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let gzip: Bytes = [31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 203, 72, 205, 201, 201, 7, 0, 134, 166, 16,
+        54, 5, 0, 0, 0]
+    let brotli: Bytes = [11, 2, 128, 104, 101, 108, 108, 111, 3]
+    result.unwrap(std.file.write(d, "app.js", b"hello"))
+    result.unwrap(std.file.write(d, "app.js.gz", gzip))
+    result.unwrap(std.file.write(d, "app.js.br", brotli))
+    let running = start(n, c, tasks, result.unwrap(assets.from_dir(d, list.new())), 4096)
+    let url = "/app-2cf24dba.js"
+    let br = exchange(n, c, running.address, "GET", url, "Accept-Encoding: gzip, br\r\n")
+    holds(status(br) == 200 && body(br) == brotli && field_is(br, "Content-Encoding", "br") &&
+        field_is(br, "ETag",
+        "\"ee016f148c5cf6a023e9367a1759b30845c6ece5d9fac9266db375c8b5ba5c50\"") && field_is(br,
+        "Vary", "Accept-Encoding") && field_is(br, "Cache-Control",
+        "public, max-age=31536000, immutable"), "Brotli variant")?
+    let gz = exchange(n, c, running.address, "GET", url, "Accept-Encoding: gzip, br;q=0\r\n")
+    holds(status(gz) == 200 && body(gz) == gzip && field_is(gz, "Content-Encoding", "gzip") &&
+        field_is(gz, "ETag",
+        "\"f901eda57fd86d4239806fd4b76f64036c1c20711267a7bc776ab2aa45069b2a\""), "gzip variant")?
+    let plain = exchange(n, c, running.address, "GET", url, "Accept-Encoding: identity\r\n")
+    holds(status(plain) == 200 && body(plain) == b"hello" && field_is(plain, "Content-Encoding",
+        ""), "identity variant")?
+    for path in ["/app.js.br", "/app.js.gz"] {
+        let hidden = exchange(n, c, running.address, "GET", path, "")
+        holds(status(hidden) == 404, string.from(path))?
+    }
+    finish(take running)
+    Ok(())
 }
