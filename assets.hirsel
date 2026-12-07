@@ -22,8 +22,13 @@ pub type Entry: shareable + send {
     formats: List[Representation]
 }
 
+/// How a matched name may be cached. Fingerprint names belong to the hashed version
+/// only. Declared names are immutable while every representation keeps its hashed
+/// version, and revalidate otherwise.
+type Caching: key + send = Revalidate | Fingerprint | Declared
+
 type DiskIndex: shareable + send {
-    paths: Map[List[String], (u64, bool)],
+    paths: Map[List[String], (u64, Caching)],
     index_html: Option[u64],
     spa_html: Option[u64]
 }
@@ -155,6 +160,27 @@ fn version_now(indexed: Representation) -> Result[Option[Representation], IoErro
     }
 }
 
+/// Every disk representation of the entry still has the version that was hashed.
+/// A name that no longer holds a regular file counts as changed.
+fn all_hashed(item: Entry) -> Result[bool, IoError] waits {
+    for i in 0u64 .. list.len(item.formats) {
+        let Disk(root, name, modified_ns) = item.formats[i].source else {
+            continue
+        }
+        match std.dir.stat(root, name) {
+            Ok(Stat(kind: File, size, modified_ns: now_ns, ..)) => {
+                if size != item.formats[i].size || now_ns != modified_ns {
+                    return Ok(false)
+                }
+            },
+            Ok(_) => return Ok(false),
+            Error(NotFound) => return Ok(false),
+            Error(e) => return Error(e),
+        }
+    }
+    Ok(true)
+}
+
 fn is_sidecar(root: Dir, name: String) -> Result[bool, IoError] waits {
     if !string.ends_with(name, ".gz") && !string.ends_with(name, ".br") {
         return Ok(false)
@@ -191,20 +217,46 @@ fn add_sidecar(root: Dir, name: String, suffix: String, coding: Coding, mut form
     Ok(())
 }
 
-fn insert_path(mut paths: Map[List[String], (u64, bool)], take parts: List[String], entry: u64,
-    immutable: bool) -> Result[(), BuildError] {
+fn insert_path(mut paths: Map[List[String], (u64, Caching)], take parts: List[String], entry: u64,
+    caching: Caching) -> Result[(), BuildError] {
     if map.contains(paths, parts) {
         let mut url = string.new()
         string.join(mut url, parts, "/")
         return Error(UrlCollision(take url))
     }
-    map.insert(mut paths, take parts, (entry, immutable))
+    map.insert(mut paths, take parts, (entry, caching))
     Ok(())
 }
 
-fn root_index(paths: Map[List[String], (u64, bool)], name: String) -> Option[u64] {
+fn root_index(paths: Map[List[String], (u64, Caching)], name: String) -> Option[u64] {
     let (entry, _) = map.get(paths, [string.from(name)])?
     Some(entry)
+}
+
+/// Options for from_dir_with. Start from dir_options() and set the fields you need.
+pub type DirOptions: send {
+    /// Directory-relative prefixes, as decoded path segments, whose files already carry
+    /// a content hash in their names, such as a bundler's output directory. Their
+    /// original names are served with `public, max-age=31536000, immutable` while
+    /// the file and its .gz and .br siblings keep the versions hashed at startup.
+    /// A prefix matches whole segments. An empty prefix covers every file.
+    immutable_prefixes: List[List[String]]
+}
+
+/// The options from_dir uses: no immutable prefixes.
+pub fn dir_options() -> DirOptions {
+    DirOptions(immutable_prefixes: list.new())
+}
+
+fn under_prefix(parts: List[String], prefixes: List[List[String]]) -> bool {
+    for i in 0u64 .. list.len(prefixes) {
+        let prefix = prefixes[i]
+        let n = list.len(prefix)
+        if n <= list.len(parts) && list.slice(parts, 0, n) == prefix {
+            return true
+        }
+    }
+    false
 }
 
 /// Indexes an immutable release directory at the given decoded URL path segments.
@@ -212,10 +264,20 @@ fn root_index(paths: Map[List[String], (u64, bool)], name: String) -> Option[u64
 /// compressed representations. Files are hashed at startup and streamed on demand.
 /// A file whose size or modification time changed is hashed again for the response.
 pub fn from_dir(directory: Dir, take mount: List[String]) -> Result[Manifest, BuildError] waits {
+    from_dir_with(directory, take mount, dir_options())
+}
+
+/// from_dir with options. Files under an immutable prefix are served at their original
+/// names as immutable. If such a file or one of its siblings changes after it was
+/// hashed, every representation of that name uses no-cache, and the original name
+/// serves the current bytes as for any other file. It is never immutable for them.
+pub fn from_dir_with(directory: Dir, take mount: List[String], take options: DirOptions) -> Result[
+    Manifest, BuildError] waits {
+    let DirOptions(immutable_prefixes: take prefixes) = take options
     let root = host.read_only(directory)
     let mut walk = std.dir.walk(root, None)
     let mut entries: List[Entry] = list.new()
-    let mut paths: Map[List[String], (u64, bool)] = map.new()
+    let mut paths: Map[List[String], (u64, Caching)] = map.new()
     while let Some(take file_entry) = std.dir.next(mut walk) ?=> AssetRead {
         let std.dir.Entry(name: take name, kind) = take file_entry
         match kind {
@@ -239,11 +301,18 @@ pub fn from_dir(directory: Dir, take mount: List[String]) -> Result[Manifest, Bu
         }
         let entry = list.len(entries)
         let already_fingerprinted = alias == std.path.name(name)
-        insert_path(mut paths, clone(parts), entry, already_fingerprinted)?
+        let caching = if already_fingerprinted {
+            Fingerprint
+        } else if under_prefix(parts, prefixes) {
+            Declared
+        } else {
+            Revalidate
+        }
+        insert_path(mut paths, clone(parts), entry, caching)?
         if !already_fingerprinted {
             let mut fingerprinted: List[String] = clone(parts)
             let _ = list.set(mut fingerprinted, list.len(parts) - 1, string.from(alias))
-            insert_path(mut paths, take fingerprinted, entry, true)?
+            insert_path(mut paths, take fingerprinted, entry, Fingerprint)?
         }
         let (take media_type, compress) = file_type(name)
         let mut formats: List[Representation] = list.with_capacity(3)
@@ -427,17 +496,28 @@ fn payload(selected: Representation, status: u16, first: u64, end: u64) -> Resul
     }
 }
 
-fn file_reply(req: std.http.Request, item: Entry, immutable: bool) -> Result[std.http.Response,
+fn file_reply(req: std.http.Request, item: Entry, caching: Caching) -> Result[std.http.Response,
     std.http.HandlerError] waits {
     let Some(indexed) = choose(item, qualities(req)) else {
         let mut unavailable = std.http.response(406, list.new(), false)?
         field(mut unavailable, "Vary", "Accept-Encoding")?
         return Ok(take unavailable)
     }
+    // A declared name stands for the bytes hashed at startup in every coding, so one
+    // edited representation makes all of them revalidate.
+    let immutable = match caching {
+        Revalidate => false,
+        Fingerprint => true,
+        Declared => match all_hashed(item) {
+            Ok(hashed) => hashed,
+            Error(_) => return fail("asset could not be read for its response"),
+        },
+    }
     match version_now(indexed) {
         Ok(None) => version_reply(req, item, indexed, immutable),
         // A fingerprinted name belongs to the hashed version only.
-        Ok(Some(_)) if immutable => std.http.response(404, list.new(), false),
+        Ok(Some(_)) if caching == Fingerprint => std.http.response(404, list.new(), false),
+        // A declared name promised the hashed bytes, so other bytes must revalidate.
         Ok(Some(fresh)) => version_reply(req, item, fresh, false),
         Error(NotFound) => std.http.response(404, list.new(), false),
         Error(_) => fail("asset could not be read for its response"),
@@ -482,7 +562,7 @@ fn version_reply(req: std.http.Request, item: Entry, selected: Representation, i
     Ok(take reply)
 }
 
-fn find_entry(files: Manifest, path: List[String]) -> Option[(u64, bool)] noalloc {
+fn find_entry(files: Manifest, path: List[String]) -> Option[(u64, Caching)] noalloc {
     if list.len(path) == 0 {
         return None
     }
@@ -491,8 +571,11 @@ fn find_entry(files: Manifest, path: List[String]) -> Option[(u64, bool)] noallo
     }
     for i in 0u64 .. list.len(files.entries) {
         let kind = name_kind(files.entries[i], path)
-        if kind != 0 {
-            return Some((i, kind == 2))
+        if kind == 2 {
+            return Some((i, Fingerprint))
+        }
+        if kind == 1 {
+            return Some((i, Revalidate))
         }
     }
     None
@@ -561,11 +644,11 @@ pub fn respond(req: std.http.Request, files: Manifest) -> Result[std.http.Respon
     let end = list.len(path)
     if prefix_len <= end && list.slice(path, 0, prefix_len) == files.mount {
         let relative = list.slice(path, prefix_len, end)
-        if let Some((entry, immutable)) = find_entry(files, relative) {
-            return file_reply(req, files.entries[entry], immutable)
+        if let Some((entry, caching)) = find_entry(files, relative) {
+            return file_reply(req, files.entries[entry], caching)
         }
         if let Some(fallback) = spa_fallback(files, relative) {
-            return file_reply(req, fallback, false)
+            return file_reply(req, fallback, Revalidate)
         }
     }
     std.http.response(404, list.new(), false)

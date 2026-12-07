@@ -31,6 +31,26 @@ fails the build. For text, JavaScript, JSON, SVG and WebAssembly, place optional
 gzip, Brotli and identity on the original URL and serves byte ranges over the
 selected representation.
 
+### Bundler output
+
+Bundlers such as Vite and webpack already put a content hash in their output
+names, for example `_assets/runs-page-629J6j1S.js`. Since 1.2.0,
+`assets.from_dir_with(web, take mount, take options)` lets the caller declare
+such directories:
+
+```hirsel
+let mut options = assets.dir_options()
+options.immutable_prefixes = [["_assets"]]
+let files = assets.from_dir_with(web, list.new(), take options)?
+```
+
+Each prefix is a list of decoded segments relative to `web`, not to the URL, so
+the mount is not repeated. A prefix matches whole segments: `_assets` covers
+`_assets/x.js` and `_assets/deep/x.js` but not `_assetsfoo/x.js`. An empty
+prefix covers every file, including `index.html`, so do not pass one for a
+directory that holds HTML. `from_dir(web, mount)` is `from_dir_with` with
+`dir_options()`, which declares no prefixes.
+
 ## Serving
 
 `respond` matches whole decoded segments and looks up the suffix relative to
@@ -82,7 +102,20 @@ through `std.http.response_slice` without copying the payload.
 ## Caching and ranges
 
 The original path uses `no-cache`. The alias includes the first eight hex digits
-of the identity SHA-256 and uses `public, max-age=31536000, immutable`.
+of the identity SHA-256 and uses `public, max-age=31536000, immutable`. The
+original path of a file under a declared immutable prefix also uses
+`public, max-age=31536000, immutable`, with the same ETags, 304s, codings and
+ranges as any other file. SPA shells chosen by fallback always use `no-cache`.
+
+A declared name promises the bytes hashed at startup. While the original and
+each of its `.gz` and `.br` siblings keep the hashed version, every
+representation is immutable. Once any of them changes, every representation of
+that name uses `no-cache`. The original name serves the file's current bytes
+under their own ETag, as for any other file. The fingerprinted alias keeps its
+own rule and gets 404 for a changed representation. A response is never
+immutable for bytes the name did not promise. Caches that already hold the old
+bytes keep them for a year, so give new content a new name, as bundlers do.
+
 `Accept-Encoding` selects a representation. Each carries its own strong ETag and
 `Vary: Accept-Encoding`. A matching `If-None-Match` gives 304. Asset
 representations include `X-Content-Type-Options: nosniff`.
@@ -126,7 +159,10 @@ inventory produces 500. Unlisted and invalid paths produce 404.
 ranges against RFC 9110 §14, strong validators and `If-None-Match`, and the
 build-time memory budget with a non-root mount. Edits before a request must
 serve the current file under its SHA-256 ETag within a 4096-byte handler
-budget. The old fingerprint must return 404. When the client grows or
+budget. The old fingerprint must return 404. The immutable prefix laws check
+the declared cache directive under a mount for GET, HEAD, a range, the gzip
+sibling and a 304, whole-segment matching, and that an edit to a declared file
+or its original makes every representation revalidate. When the client grows or
 rewrites a file after reading the head, any complete body must match the
 version that head describes. The SPA law checks both shell orders, mount
 boundaries, status inspection, and conditional requests. The site laws exercise

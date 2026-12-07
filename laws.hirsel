@@ -598,3 +598,95 @@ fn http_dir_asset_brotli_sidecars(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Res
     finish(take running)
     Ok(())
 }
+
+const IMMUTABLE: String = "public, max-age=31536000, immutable"
+
+/// A bundler such as Vite names its output by content, so the caller declares the
+/// `_assets` prefix immutable. Under the mount `vm`, the original name of a file in
+/// `_assets` is immutable for GET, HEAD, ranges, its gzip sibling and a matching
+/// If-None-Match (RFC 9110 §8.8.3), with the same ETags as any other file. Prefixes
+/// match whole segments, so `_assetsfoo` and the root page still use no-cache, and
+/// from_dir without options keeps no-cache for every original name.
+@test
+fn immutable_prefixes(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    result.unwrap(std.dir.create_dir(d, "_assets"))
+    result.unwrap(std.dir.create_dir(d, "_assets/deep"))
+    result.unwrap(std.dir.create_dir(d, "_assetsfoo"))
+    result.unwrap(std.file.write(d, "_assets/runs-629J6j1S.js", b"hello"))
+    result.unwrap(std.file.write(d, "_assets/runs-629J6j1S.js.gz", gzip_hello()))
+    result.unwrap(std.file.write(d, "_assets/deep/chunk-Ab12Cd34.css", b"hello"))
+    result.unwrap(std.file.write(d, "_assetsfoo/x.js", b"hello"))
+    result.unwrap(std.file.write(d, "index.html", b"hello"))
+    let mut options = assets.dir_options()
+    options.immutable_prefixes = [["_assets"]]
+    let running = start(n, c, tasks, result.unwrap(assets.from_dir_with(d, ["vm"], take options)),
+        4096)
+    let a = running.address
+    let js = "/vm/_assets/runs-629J6j1S.js"
+    let plain = "Accept-Encoding: identity\r\n"
+    let declared = validated(n, c, a, "GET", js, plain, 200, IDENTITY_TAG, IMMUTABLE, "", "5",
+        b"hello") && validated(n, c, a, "GET", "/vm/_assets/deep/chunk-Ab12Cd34.css", plain, 200,
+        IDENTITY_TAG, IMMUTABLE, "", "5", b"hello")
+    holds(declared, "a file under the declared prefix was not immutable at its original name")?
+    let revalidated = validated(n, c, a, "GET", "/vm/_assetsfoo/x.js", plain, 200, IDENTITY_TAG,
+        "no-cache", "", "5", b"hello") && validated(n, c, a, "GET", "/vm/index.html", plain, 200,
+        IDENTITY_TAG, "no-cache", "", "5", b"hello") && validated(n, c, a, "GET", "/vm/", plain,
+        200, IDENTITY_TAG, "no-cache", "", "5", b"hello")
+    holds(revalidated, "a file outside the declared prefix, or a shell, was not no-cache")?
+    let mut conditional = string.from(plain)
+    string.push(mut conditional, "If-None-Match: ")
+    string.push(mut conditional, IDENTITY_TAG)
+    string.push(mut conditional, "\r\n")
+    let semantics = validated(n, c, a, "GET", js, conditional, 304, IDENTITY_TAG, IMMUTABLE, "",
+        "", b"") && validated(n, c, a, "HEAD", js, plain, 200, IDENTITY_TAG, IMMUTABLE, "", "5",
+        b"") && validated(n, c, a, "GET", js, "Accept-Encoding: gzip\r\n", 200, GZIP_TAG,
+        IMMUTABLE, "gzip", "25", gzip_hello()) && validated(n, c, a, "GET", js,
+        "Accept-Encoding: identity\r\nRange: bytes=1-3\r\n", 206, IDENTITY_TAG, IMMUTABLE, "", "3",
+        b"ell") && validated(n, c, a, "GET", "/vm/_assets/runs-629J6j1S-2cf24dba.js", plain, 200,
+        IDENTITY_TAG, IMMUTABLE, "", "5", b"hello")
+    holds(semantics, "a declared name lost its validator, HEAD, gzip, range or alias behaviour")?
+    let outside = status(exchange(n, c, a, "GET", "/_assets/runs-629J6j1S.js", ""))
+    finish(take running)
+    holds(outside == 404, "a declared prefix matched outside the mount")?
+    let default_files = result.unwrap(assets.from_dir(d, ["vm"]))
+    let defaults = start(n, c, tasks, take default_files, 4096)
+    let unchanged_default = validated(n, c, defaults.address, "GET", js, plain, 200, IDENTITY_TAG,
+        "no-cache", "", "5", b"hello")
+    finish(take defaults)
+    holds(unchanged_default, "from_dir without options marked an original name immutable")
+}
+
+/// A declared name promises the bytes hashed at startup. After the original is
+/// rewritten, its name serves the current bytes under their own ETag with no-cache,
+/// and the unchanged gzip sibling also revalidates because the name no longer stands
+/// for one content. The fingerprinted alias of the old version returns 404.
+@test
+fn immutable_prefix_edit(d: Dir, n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    result.unwrap(std.dir.create_dir(d, "_assets"))
+    let name = "_assets/runs-629J6j1S.js"
+    let url = "/_assets/runs-629J6j1S.js"
+    result.unwrap(std.file.write(d, name, b"hello"))
+    result.unwrap(std.file.write(d, "_assets/runs-629J6j1S.js.gz", gzip_hello()))
+    let mut options = assets.dir_options()
+    options.immutable_prefixes = [["_assets"]]
+    let running = start(n, c, tasks, result.unwrap(assets.from_dir_with(d, list.new(),
+        take options)), 4096)
+    let a = running.address
+    let plain = "Accept-Encoding: identity\r\n"
+    holds(validated(n, c, a, "GET", url, plain, 200, IDENTITY_TAG, IMMUTABLE, "", "5", b"hello"),
+        "the hashed version was not immutable")?
+    result.unwrap(std.file.write(d, name, b"hello, edited"))
+    let Some(_) = served(d, n, c, a, url, name) else {
+        fail("the edited file was not served with its current bytes and ETag")
+    }
+    let edited = exchange(n, c, a, "GET", url, plain)
+    let sibling = exchange(n, c, a, "GET", url, "Accept-Encoding: gzip\r\n")
+    let alias = status(exchange(n, c, a, "GET", "/_assets/runs-629J6j1S-2cf24dba.js", ""))
+    finish(take running)
+    holds(field_is(edited, "Cache-Control", "no-cache") && body(edited) == b"hello, edited",
+        "an edited file was served as immutable under its declared name")?
+    holds(status(sibling) == 200 && field_is(sibling, "Content-Encoding", "gzip") && field_is(
+        sibling, "Cache-Control", "no-cache"),
+        "the gzip sibling of an edited file was still immutable")?
+    holds(alias == 404, "the fingerprinted name of the replaced version still resolved")
+}
